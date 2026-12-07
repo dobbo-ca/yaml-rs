@@ -22,6 +22,8 @@ pub(crate) struct Composer {
     sc: Scanner,
     handles: HashMap<String, String>,
     anchors: HashMap<String, Anchor>,
+    /// Subtree height of each collection (aliases included), keyed by node address.
+    heights: HashMap<*const Node, usize>,
 }
 
 fn perr(ctx: Option<&str>, cm: Option<Mark>, problem: impl Into<String>, at: Mark) -> Box<Error> {
@@ -70,6 +72,7 @@ impl Composer {
             sc,
             handles: HashMap::new(),
             anchors: HashMap::new(),
+            heights: HashMap::new(),
         })
     }
 
@@ -91,6 +94,7 @@ impl Composer {
     /// Start of the next document (`None` at stream end) and whether it is explicit (`---`).
     fn begin_document(&mut self, first: bool) -> Res<Option<(Mark, bool)>> {
         self.anchors.clear();
+        self.heights.clear();
         if first && !matches!(self.peek_t()?, T::Directive | T::DocStart | T::StreamEnd) {
             self.default_handles();
             return Ok(Some((self.peek_start()?, false)));
@@ -287,7 +291,7 @@ impl Composer {
         if indentless && t == T::BlockEntry {
             self.declare(&p.anchor, p.start)?;
             let (items, end) = self.indentless_sequence(depth)?;
-            return Ok(self.seq(p, items, false, end));
+            return self.seq(p, items, false, end);
         }
         match t {
             T::Scalar => {
@@ -313,27 +317,27 @@ impl Composer {
                     start: p.start,
                     end: tok.end,
                 };
-                Ok(self.finish(p.anchor, node))
+                self.finish(p.anchor, node)
             }
             T::FlowSeqStart => {
                 self.declare(&p.anchor, p.start)?;
                 let (items, end) = self.flow_sequence(depth)?;
-                Ok(self.seq(p, items, true, end))
+                self.seq(p, items, true, end)
             }
             T::FlowMapStart => {
                 self.declare(&p.anchor, p.start)?;
                 let (pairs, end) = self.flow_mapping(depth)?;
-                Ok(self.map(p, pairs, true, end))
+                self.map(p, pairs, true, end)
             }
             T::BlockSeqStart if block => {
                 self.declare(&p.anchor, p.start)?;
                 let (items, end) = self.block_sequence(depth)?;
-                Ok(self.seq(p, items, false, end))
+                self.seq(p, items, false, end)
             }
             T::BlockMapStart if block => {
                 self.declare(&p.anchor, p.start)?;
                 let (pairs, end) = self.block_mapping(depth)?;
-                Ok(self.map(p, pairs, false, end))
+                self.map(p, pairs, false, end)
             }
             _ if p.had_props => {
                 // properties with no content: an empty scalar
@@ -351,7 +355,7 @@ impl Composer {
                     start: p.start,
                     end: p.end,
                 };
-                Ok(self.finish(p.anchor, node))
+                self.finish(p.anchor, node)
             }
             _ => {
                 let tok = self.sc.peek_token()?;
@@ -369,7 +373,7 @@ impl Composer {
         }
     }
 
-    fn seq(&mut self, p: Props, items: Vec<Rc<Node>>, flow: bool, end: Mark) -> Rc<Node> {
+    fn seq(&mut self, p: Props, items: Vec<Rc<Node>>, flow: bool, end: Mark) -> Res<Rc<Node>> {
         let tag = explicit_or(&p.tag, TAG_SEQ);
         let node = Node {
             tag,
@@ -380,7 +384,7 @@ impl Composer {
         self.finish(p.anchor, node)
     }
 
-    fn map(&mut self, p: Props, pairs: Pairs, flow: bool, end: Mark) -> Rc<Node> {
+    fn map(&mut self, p: Props, pairs: Pairs, flow: bool, end: Mark) -> Res<Rc<Node>> {
         let tag = explicit_or(&p.tag, TAG_MAP);
         let node = Node {
             tag,
@@ -426,14 +430,33 @@ impl Composer {
         Ok(())
     }
 
-    fn finish(&mut self, anchor: Option<String>, node: Node) -> Rc<Node> {
+    /// Record a collection's height; aliases make the node graph deeper than the nesting
+    /// `compose_node` sees, so cap the real height (construct and Drop recurse on it).
+    fn register(&mut self, rc: &Rc<Node>) -> Res<()> {
+        let h = |n: &Rc<Node>| self.heights.get(&Rc::as_ptr(n)).copied().unwrap_or(0);
+        let max = match &rc.kind {
+            NodeKind::Scalar { .. } => 0,
+            NodeKind::Sequence { items, .. } => items.iter().map(h).max().unwrap_or(0),
+            NodeKind::Mapping { pairs, .. } => {
+                pairs.iter().map(|(k, v)| h(k).max(h(v))).max().unwrap_or(0)
+            }
+        };
+        if max + 1 > MAX_DEPTH {
+            return Err(cerr(None, None, "nesting too deep", rc.start));
+        }
+        self.heights.insert(Rc::as_ptr(rc), max + 1);
+        Ok(())
+    }
+
+    fn finish(&mut self, anchor: Option<String>, node: Node) -> Res<Rc<Node>> {
         let rc = Rc::new(node);
+        self.register(&rc)?;
         if let Some(name) = anchor
             && let Some(a) = self.anchors.get_mut(&name)
         {
             a.node = Some(rc.clone());
         }
-        rc
+        Ok(rc)
     }
 
     fn block_sequence(&mut self, depth: usize) -> Res<(Vec<Rc<Node>>, Mark)> {
@@ -544,7 +567,7 @@ impl Composer {
                         empty_scalar(m)
                     };
                     let end = self.peek_start()?;
-                    items.push(Rc::new(Node {
+                    let pair = Rc::new(Node {
                         tag: Cow::Borrowed(TAG_MAP),
                         kind: NodeKind::Mapping {
                             pairs: vec![(key, value)],
@@ -552,7 +575,9 @@ impl Composer {
                         },
                         start: ks,
                         end,
-                    }));
+                    });
+                    self.register(&pair)?;
+                    items.push(pair);
                     continue;
                 } else if self.peek_t()? != T::FlowSeqEnd {
                     items.push(self.compose_node(false, false, depth + 1)?);

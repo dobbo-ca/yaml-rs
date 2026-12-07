@@ -3,7 +3,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::node::*;
 use crate::resolve::timestamp_parts;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// A constructed YAML value (what `yaml.safe_load` would hand back, with Python types mapped
@@ -82,13 +82,13 @@ impl Value {
 impl Node {
     /// Construct with PyYAML's `SafeLoader`: unknown tags are an error.
     pub fn to_value(&self) -> Result<Value, Error> {
-        construct(self, false)
+        construct(self, &mut Cx::new(self, false))
     }
 
     /// Construct like graphify's permissive loader: any unknown `!`-prefixed tag is built as
     /// if the tag were absent (`!!python/...` and other `tag:` URIs still fail).
     pub fn to_value_permissive(&self) -> Result<Value, Error> {
-        construct(self, true)
+        construct(self, &mut Cx::new(self, true))
     }
 
     /// The pairs of a mapping node with `<<` merge keys expanded, as PyYAML's
@@ -184,7 +184,44 @@ fn scalar(n: &Node) -> Result<&str, Error> {
     }
 }
 
-fn construct(n: &Node, permissive: bool) -> Result<Value, Error> {
+/// Construction state: aliased nodes are rebuilt per reference, so cap the total work at
+/// `EXPANSION` times the number of distinct nodes (billion laughs).
+struct Cx {
+    permissive: bool,
+    left: usize,
+}
+
+const EXPANSION: usize = 32;
+
+impl Cx {
+    fn new(root: &Node, permissive: bool) -> Cx {
+        fn walk(n: &Node, seen: &mut HashSet<*const Node>) {
+            if !seen.insert(n) {
+                return;
+            }
+            match &n.kind {
+                NodeKind::Scalar { .. } => {}
+                NodeKind::Sequence { items, .. } => items.iter().for_each(|i| walk(i, seen)),
+                NodeKind::Mapping { pairs, .. } => pairs.iter().for_each(|(k, v)| {
+                    walk(k, seen);
+                    walk(v, seen);
+                }),
+            }
+        }
+        let mut seen = HashSet::new();
+        walk(root, &mut seen);
+        Cx {
+            permissive,
+            left: seen.len() * EXPANSION + 1024,
+        }
+    }
+}
+
+fn construct(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
+    cx.left = cx
+        .left
+        .checked_sub(1)
+        .ok_or_else(|| cerr(None, n, "alias expansion too large"))?;
     match &*n.tag {
         TAG_NULL => {
             scalar(n)?;
@@ -197,23 +234,23 @@ fn construct(n: &Node, permissive: bool) -> Result<Value, Error> {
         TAG_TIMESTAMP => construct_timestamp(n),
         TAG_STR => Ok(Value::Str(scalar(n)?.to_string())),
         TAG_SEQ => match &n.kind {
-            NodeKind::Sequence { .. } => construct_seq(n, permissive),
+            NodeKind::Sequence { .. } => construct_seq(n, cx),
             _ => Err(cerr(
                 None,
                 n,
                 format!("expected a sequence node, but found {}", n.kind_name()),
             )),
         },
-        TAG_MAP => construct_map(n, permissive),
-        TAG_OMAP | TAG_PAIRS => construct_pairs(n, permissive),
-        TAG_SET => match construct_map(n, permissive)? {
+        TAG_MAP => construct_map(n, cx),
+        TAG_OMAP | TAG_PAIRS => construct_pairs(n, cx),
+        TAG_SET => match construct_map(n, cx)? {
             Value::Map(m) => Ok(Value::Set(m.into_iter().map(|(k, _)| k).collect())),
             _ => unreachable!(),
         },
-        t if permissive && t.starts_with('!') => match &n.kind {
+        t if cx.permissive && t.starts_with('!') => match &n.kind {
             NodeKind::Scalar { value, .. } => Ok(Value::Str(value.clone())),
-            NodeKind::Sequence { .. } => construct_seq(n, permissive),
-            NodeKind::Mapping { .. } => construct_map(n, permissive),
+            NodeKind::Sequence { .. } => construct_seq(n, cx),
+            NodeKind::Mapping { .. } => construct_map(n, cx),
         },
         t => Err(cerr(
             None,
@@ -223,11 +260,11 @@ fn construct(n: &Node, permissive: bool) -> Result<Value, Error> {
     }
 }
 
-fn construct_seq(n: &Node, permissive: bool) -> Result<Value, Error> {
+fn construct_seq(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
     let items = n.items().expect("sequence");
     items
         .iter()
-        .map(|i| construct(i, permissive))
+        .map(|i| construct(i, cx))
         .collect::<Result<Vec<_>, _>>()
         .map(Value::Seq)
 }
@@ -256,13 +293,26 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
         None => return Err(bad()),
     };
     let sign = |x: i64| Value::Int(if neg { -x } else { x });
+    // Any integer text: `Int` when it fits `i64` (including `i64::MIN`), else `BigInt`.
+    let dec = |neg: bool, digits: &str| {
+        let text = format!("{}{digits}", if neg { "-" } else { "" });
+        text.parse::<i64>().map_or(Value::BigInt(text), Value::Int)
+    };
     let radix = |digits: &str, r: u32| -> Result<Value, Error> {
-        if digits.is_empty() {
+        // Python's `int(digits, r)` takes its own sign (`0x-1f`), which flips ours.
+        let (dneg, digits) = match digits.as_bytes().first() {
+            Some(b'-') => (true, &digits[1..]),
+            Some(b'+') => (false, &digits[1..]),
+            _ => (false, digits),
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_digit(r)) {
             return Err(bad());
         }
-        i64::from_str_radix(digits, r)
-            .map(sign)
-            .map_err(|_| cerr(None, n, format!("integer too large '{raw}'")))
+        // ponytail: O(n^2) radix conversion, so long literals are refused; use a bignum if needed.
+        if digits.len() > 4096 {
+            return Err(cerr(None, n, format!("integer too large '{raw}'")));
+        }
+        Ok(dec(neg ^ dneg, &radix_to_decimal(digits, r)))
     };
     if v == "0" {
         Ok(Value::Int(0))
@@ -293,11 +343,29 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
     } else if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
         Err(bad())
     } else {
-        match v.parse::<i64>() {
-            Ok(x) => Ok(sign(x)),
-            Err(_) => Ok(Value::BigInt(format!("{}{v}", if neg { "-" } else { "" }))),
+        Ok(dec(neg, v))
+    }
+}
+
+/// Decimal text of the unsigned integer `digits` in base `r` (2, 8 or 16).
+fn radix_to_decimal(digits: &str, r: u32) -> String {
+    let mut limbs: Vec<u32> = vec![0]; // base 1e9, little endian
+    for c in digits.chars() {
+        let mut carry = c.to_digit(r).unwrap() as u64;
+        for l in limbs.iter_mut() {
+            let x = *l as u64 * r as u64 + carry;
+            *l = (x % 1_000_000_000) as u32;
+            carry = x / 1_000_000_000;
+        }
+        if carry > 0 {
+            limbs.push(carry as u32);
         }
     }
+    let mut out = limbs.last().unwrap().to_string();
+    for l in limbs.iter().rev().skip(1) {
+        out.push_str(&format!("{l:09}"));
+    }
+    out
 }
 
 fn construct_float(n: &Node) -> Result<Value, Error> {
@@ -426,7 +494,7 @@ fn construct_timestamp(n: &Node) -> Result<Value, Error> {
     }))
 }
 
-fn construct_pairs(n: &Node, permissive: bool) -> Result<Value, Error> {
+fn construct_pairs(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
     let what = if n.tag == TAG_OMAP {
         "ordered map"
     } else {
@@ -470,8 +538,8 @@ fn construct_pairs(n: &Node, permissive: bool) -> Result<Value, Error> {
             ));
         }
         out.push(Value::Seq(vec![
-            construct(&pairs[0].0, permissive)?,
-            construct(&pairs[0].1, permissive)?,
+            construct(&pairs[0].0, cx)?,
+            construct(&pairs[0].1, cx)?,
         ]));
     }
     Ok(Value::Seq(out))
@@ -508,7 +576,7 @@ fn key_of(v: &Value) -> Option<Key> {
     })
 }
 
-fn construct_map(n: &Node, permissive: bool) -> Result<Value, Error> {
+fn construct_map(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
     if !n.is_mapping() {
         return Err(cerr(
             None,
@@ -519,7 +587,7 @@ fn construct_map(n: &Node, permissive: bool) -> Result<Value, Error> {
     let mut out: Vec<(Value, Value)> = Vec::new();
     let mut seen: HashMap<Key, usize> = HashMap::new();
     for (k, v) in n.flatten_mapping()? {
-        let key = construct(&k, permissive)?;
+        let key = construct(&k, cx)?;
         let Some(id) = key_of(&key) else {
             return Err(cerr(
                 Some("while constructing a mapping"),
@@ -527,7 +595,7 @@ fn construct_map(n: &Node, permissive: bool) -> Result<Value, Error> {
                 "found unhashable key",
             ));
         };
-        let value = construct(&v, permissive)?;
+        let value = construct(&v, cx)?;
         match seen.get(&id) {
             Some(&pos) => out[pos].1 = value,
             None => {

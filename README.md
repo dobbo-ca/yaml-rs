@@ -93,7 +93,7 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * Implicit resolution exactly as PyYAML's `Resolver`:
   * `bool`: `yes/Yes/YES/no/.../true/.../false/.../on/.../off/...` (the case variants PyYAML lists)
   * `int`: decimal, `_` separators, `0b101`, `0x1F`, leading-zero octal (`017`; **not** `0o17`),
-    sexagesimal (`1:30`, `190:20:30`), arbitrary size (`BigInt` beyond `i64` for decimals)
+    sexagesimal (`1:30`, `190:20:30`), arbitrary size (`BigInt` beyond `i64`; hex/binary/octal up to 4096 digits)
   * `float`: needs a dot (`1.`, `.5`, `1.5`); an exponent needs a sign (`1.5e+3`; `1e3` and
     `1.5e3` are strings); `.inf`, `-.inf`, `.nan`; sexagesimal floats
   * `null`: `~`, `null`, `Null`, `NULL`, empty
@@ -116,9 +116,10 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * **Merge order is PyYAML 6.0.3's.** PyYAML 6.0.4 changed `<<: [*a, *b]` so the *later* map
   wins; this crate (and graphify's own tests) use the earlier-wins behaviour of 6.0.3 and
   before, which matches the YAML merge spec.
-* Aliased nodes are shared in the node tree but copied when constructing a `Value`, so a
-  "billion laughs" document builds a large `Value` (PyYAML shares the Python object instead).
-  Use the node API for untrusted input, or cap the size beforehand (graphify caps at 1 MiB).
+* Aliased nodes are shared in the node tree but copied when constructing a `Value` (PyYAML
+  shares the Python object). To stop "billion laughs" documents, construction fails with
+  "alias expansion too large" past 32x the number of distinct nodes (+1024); the nesting limit
+  of 128 also counts through aliases.
 * Malformed explicit-tag scalars where Python's `int()`/`base64` are lenient in odd ways
   (`!!int " 12"`, `!!binary` with data after the padding) may differ.
 * Input is `&str` (valid UTF-8); decoding bytes (graphify decodes with `errors="ignore"`) is the

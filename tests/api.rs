@@ -304,3 +304,70 @@ fn values() {
         Value::BigInt("12345678901234567890".into())
     );
 }
+
+#[test]
+fn alias_chain_depth_is_bounded() {
+    // Each link nests 120 levels and aliases the previous anchor: the node graph gets
+    // arbitrarily deep although each nesting is under the composer's limit.
+    let mut doc = String::new();
+    for i in 0..2000 {
+        let inner = if i == 0 {
+            "x".to_string()
+        } else {
+            format!("*a{}", i - 1)
+        };
+        doc += &format!(
+            "a{i}: &a{i} {}{inner}{}\n",
+            "[".repeat(120),
+            "]".repeat(120)
+        );
+    }
+    assert!(compose_all(&doc).is_err());
+    assert!(load_all(&doc).is_err());
+    doc += "--- [";
+    assert!(compose_all(&doc).is_err());
+}
+
+#[test]
+fn billion_laughs_is_rejected() {
+    let mut doc = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+    for i in 1..7 {
+        let p = format!("*a{}", i - 1);
+        let items = vec![p; 10].join(", ");
+        doc += &format!("a{i}: &a{i} [{items}]\n");
+    }
+    assert!(load(&doc).is_err());
+    // modest reuse still works
+    let ok = load("a: &x {k: 1}\nb: *x\nc: *x\n").unwrap();
+    assert_eq!(ok.get("c").unwrap().get("k"), Some(&Value::Int(1)));
+}
+
+#[test]
+fn radix_ints_beyond_i64() {
+    let v = |t: &str| {
+        load(&format!("v: {t}\n"))
+            .unwrap()
+            .get("v")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        v("0xFFFFFFFFFFFFFFFF"),
+        Value::BigInt("18446744073709551615".into())
+    );
+    assert_eq!(v("-0x8000000000000000"), Value::Int(i64::MIN));
+    assert_eq!(
+        v("-0x8000000000000001"),
+        Value::BigInt("-9223372036854775809".into())
+    );
+    assert_eq!(v("-9223372036854775808"), Value::Int(i64::MIN));
+    assert_eq!(
+        v(&format!("0b1{}", "0".repeat(64))),
+        Value::BigInt("18446744073709551616".into())
+    );
+    assert_eq!(
+        v("01777777777777777777777"),
+        Value::BigInt("18446744073709551615".into())
+    );
+    assert_eq!(v("0x1F"), Value::Int(31));
+}
