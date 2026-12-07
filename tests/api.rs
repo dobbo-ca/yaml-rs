@@ -427,18 +427,19 @@ fn sexagesimal_int_beyond_i64() {
 }
 
 #[test]
-fn nesting_limit_matches_pyyaml() {
-    // PyYAML 6.0.3 / CPython 3.15 (recursion limit 1000) accepts 489..492 levels depending on
-    // the construct, and fails from ~495. Debug builds need ~6 MiB of stack at the limit
-    // (release ~1 MiB), more than a 2 MiB test thread, hence the explicit thread.
+#[allow(clippy::type_complexity)]
+fn nesting_limit_never_exceeds_pyyaml() {
+    // PyYAML 6.0.3 on CPython 3.15 called at the top of the stack (recursion limit 1000) accepts
+    // at most flow seq 493, flow map 492, block map 490, block seq 491 levels (measured; it is
+    // lower when called from deeper frames). Each case is `(input, levels accepted here,
+    // PyYAML's top-level limit)`; one more level must be rejected. Debug builds need ~6 MiB of
+    // stack at the limit (release ~1 MiB), more than a 2 MiB test thread, hence the explicit
+    // thread.
     std::thread::Builder::new()
         .stack_size(16 << 20)
         .spawn(|| {
             let flow = |n: usize| format!("{}x{}", "[".repeat(n), "]".repeat(n));
-            assert!(load(&flow(450)).is_ok());
-            assert!(compose(&flow(450)).is_ok());
-            assert!(load(&flow(489)).is_ok());
-            assert!(load(&flow(600)).is_err());
+            let map = |n: usize| format!("{}x{}", "{a: ".repeat(n), "}".repeat(n));
             let block = |n: usize| -> String {
                 (0..n)
                     .map(|i| format!("{}a:\n", " ".repeat(i)))
@@ -446,13 +447,19 @@ fn nesting_limit_matches_pyyaml() {
                     + &" ".repeat(n)
                     + "a: 1\n"
             };
-            assert!(load(&block(450)).is_ok());
-            assert!(load(&block(489)).is_ok());
-            assert!(load(&block(600)).is_err());
             let seq = |n: usize| "- ".repeat(n) + "1\n";
-            assert!(load(&seq(450)).is_ok());
-            assert!(load(&seq(489)).is_ok());
-            assert!(load(&seq(600)).is_err());
+            let cases: [(&dyn Fn(usize) -> String, usize, usize); 4] = [
+                (&flow, 490, 493),
+                (&map, 490, 492),
+                (&block, 489, 490),
+                (&seq, 490, 491),
+            ];
+            for (gen_, ours, pyyaml) in cases {
+                assert!(ours <= pyyaml);
+                assert!(load(&gen_(ours)).is_ok(), "{ours} accepted");
+                assert!(load(&gen_(ours + 1)).is_err(), "{} rejected", ours + 1);
+            }
+            assert!(compose(&flow(450)).is_ok());
         })
         .unwrap()
         .join()

@@ -103,10 +103,14 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * `SafeConstructor` types for explicit tags: `!!str !!int !!float !!bool !!null !!timestamp
   !!binary !!seq !!map !!set !!omap !!pairs`.
 * Node marks (`index`, `line`, `column` for both ends of every node) identical to PyYAML.
-* A nesting limit of 491 levels, matching PyYAML 6.0.3 on CPython 3.15 (its recursion limit of
-  1000 allows 489 to 492 depending on the construct); deeper input is an error. Parsing recurses,
-  so at the limit it needs about 1 MiB of stack in a release build and up to about 6 MiB in a
-  debug build (more than a 2 MiB thread).
+* A nesting limit: 489 levels of block mappings, 490 of flow sequences, flow mappings or block
+  sequences are accepted; deeper input is an error. This never exceeds what PyYAML 6.0.3 accepts
+  on CPython 3.15 when `safe_load` is called at the top of the stack (490 to 493, from its
+  recursion limit of 1000). PyYAML's own limit drops by one level for every Python frame above
+  the call, so a caller deeper in the stack sees a lower limit than this crate's fixed one.
+  Parsing recurses, so at the limit it needs about 1 MiB of stack in a release build and up to
+  about 6 MiB in a debug build; a 2 MiB thread can overflow in a debug build on input nested
+  more than about 250 levels.
 
 ## Not supported / known differences
 
@@ -124,6 +128,8 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
   "alias expansion too large" past 32x the number of distinct nodes (+1024); the nesting limit
   also counts through aliases. `flatten_mapping` (merge keys) is bounded the same way ("merge
   expansion too large").
+* `!!int`/`!!float` follow Python's `int()`/`float()` (surrounding whitespace, signs, `inf`,
+  `nan`) except that non-ASCII Unicode digits are refused.
 * Malformed explicit-tag scalars where Python's `int()`/`base64` are lenient in odd ways
   (`!!binary` with data after the padding) may differ.
 * Input is `&str` (valid UTF-8); decoding bytes (graphify decodes with `errors="ignore"`) is the

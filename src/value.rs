@@ -292,6 +292,80 @@ fn construct_bool(n: &Node) -> Result<Value, Error> {
     }
 }
 
+/// What Python's `int()`/`float()` strip: `str.isspace()`.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// Python's `int(s, base)` for a string without underscores: surrounding whitespace, a sign, the
+/// base's own prefix (`0x` for 16, `0o` for 8, `0b` for 2; any case), then digits. Returns the
+/// sign and the digits. Digits beyond ASCII (Python accepts any Unicode decimal) are refused.
+fn py_int(s: &str, base: u32) -> Option<(bool, &str)> {
+    let s = s.trim_matches(py_space);
+    let (neg, s) = match s.chars().next() {
+        Some('-') => (true, &s[1..]),
+        Some('+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let prefix = match base {
+        2 => "0b",
+        8 => "0o",
+        16 => "0x",
+        _ => "",
+    };
+    let s = match s.get(..2) {
+        Some(h) if h.eq_ignore_ascii_case(prefix) => &s[2..],
+        _ => s,
+    };
+    (!s.is_empty() && s.chars().all(|c| c.is_digit(base))).then_some((neg, s))
+}
+
+const LIMB: u64 = 1_000_000_000;
+
+/// `acc = acc * 60 + add`, base-1e9 little-endian limbs, any size.
+fn mul60_add(acc: &mut Vec<u32>, add: &[u32]) {
+    let mut carry = 0u64;
+    for i in 0..acc.len().max(add.len()) {
+        if i == acc.len() {
+            acc.push(0);
+        }
+        let x = acc[i] as u64 * 60 + add.get(i).map_or(0, |&a| a as u64) + carry;
+        acc[i] = (x % LIMB) as u32;
+        carry = x / LIMB;
+    }
+    while carry > 0 {
+        acc.push((carry % LIMB) as u32);
+        carry /= LIMB;
+    }
+    while acc.last() == Some(&0) {
+        acc.pop();
+    }
+}
+
+/// `a -= b` for `a >= b`.
+fn sub_limbs(a: &mut Vec<u32>, b: &[u32]) {
+    let mut borrow = 0i64;
+    for (i, l) in a.iter_mut().enumerate() {
+        let mut x = *l as i64 - b.get(i).map_or(0, |&v| v as i64) - borrow;
+        borrow = i64::from(x < 0);
+        if x < 0 {
+            x += LIMB as i64;
+        }
+        *l = x as u32;
+    }
+    while a.last() == Some(&0) {
+        a.pop();
+    }
+}
+
+fn limbs_text(l: &[u32]) -> String {
+    let mut text = l.last().map_or("0".into(), |t| t.to_string());
+    for x in l.iter().rev().skip(1) {
+        text.push_str(&format!("{x:09}"));
+    }
+    text
+}
+
 fn construct_int(n: &Node) -> Result<Value, Error> {
     let bad = || {
         cerr(
@@ -300,8 +374,8 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
             format!("invalid integer '{}'", n.as_scalar().unwrap_or("")),
         )
     };
-    // Python's `int()` ignores surrounding whitespace (`! |` scalars end in a newline).
-    let raw = scalar(n)?.trim().replace('_', "");
+    // PyYAML looks at the raw text; only the final `int()` call strips whitespace.
+    let raw = scalar(n)?.replace('_', "");
     let (neg, v) = match raw.as_bytes().first() {
         Some(b'-') => (true, &raw[1..]),
         Some(b'+') => (false, &raw[1..]),
@@ -311,18 +385,16 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
     // Any integer text: `Int` when it fits `i64` (including `i64::MIN`), else `BigInt`.
     let dec = |neg: bool, digits: &str| {
         let text = format!("{}{digits}", if neg { "-" } else { "" });
-        text.parse::<i64>().map_or(Value::BigInt(text), Value::Int)
+        text.parse::<i64>().map_or_else(
+            |_| {
+                let d = digits.trim_start_matches('0');
+                Value::BigInt(format!("{}{d}", if neg { "-" } else { "" }))
+            },
+            Value::Int,
+        )
     };
     let radix = |digits: &str, r: u32| -> Result<Value, Error> {
-        // Python's `int(digits, r)` takes its own sign (`0x-1f`), which flips ours.
-        let (dneg, digits) = match digits.as_bytes().first() {
-            Some(b'-') => (true, &digits[1..]),
-            Some(b'+') => (false, &digits[1..]),
-            _ => (false, digits),
-        };
-        if digits.is_empty() || !digits.chars().all(|c| c.is_digit(r)) {
-            return Err(bad());
-        }
+        let (dneg, digits) = py_int(digits, r).ok_or_else(bad)?;
         // ponytail: O(n^2) radix conversion, so long literals are refused; use a bignum if needed.
         if digits.len() > 4096 {
             return Err(cerr(None, n, format!("integer too large '{raw}'")));
@@ -336,51 +408,41 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
     } else if let Some(d) = v.strip_prefix("0x") {
         radix(d, 16)
     } else if v.starts_with('0') {
-        // Python's `int(v, 8)` also accepts an `0o` prefix.
-        radix(
-            v.strip_prefix("0o")
-                .or_else(|| v.strip_prefix("0O"))
-                .unwrap_or(v),
-            8,
-        )
+        radix(v, 8)
     } else if v.contains(':') {
-        let mut parts = v.split(':');
-        let first = parts.next().unwrap_or("");
-        if first.is_empty() || !first.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(bad());
+        // Python sums `int(part) * 60^k` over signed parts; keep the positive and negative
+        // contributions apart (Horner on each) so every step is unsigned limb arithmetic.
+        let (mut pos, mut neg_sum): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        for part in v.split(':') {
+            let (pneg, digits) = py_int(part, 10).ok_or_else(bad)?;
+            let l: Vec<u32> = digits
+                .as_bytes()
+                .rchunks(9)
+                .map(|c| std::str::from_utf8(c).unwrap().parse().unwrap())
+                .collect();
+            let (hit, other) = if pneg {
+                (&mut neg_sum, &mut pos)
+            } else {
+                (&mut pos, &mut neg_sum)
+            };
+            mul60_add(hit, &l);
+            mul60_add(other, &[]);
         }
-        // Horner over base-1e9 limbs (little endian), so any length is exact like Python's int.
-        let mut limbs: Vec<u64> = Vec::new();
-        for c in first.as_bytes().rchunks(9) {
-            limbs.push(std::str::from_utf8(c).unwrap().parse().unwrap());
+        let below = pos
+            .len()
+            .cmp(&neg_sum.len())
+            .then_with(|| pos.iter().rev().cmp(neg_sum.iter().rev()))
+            .is_lt();
+        if below {
+            sub_limbs(&mut neg_sum, &pos);
+            Ok(dec(neg ^ true, &limbs_text(&neg_sum)))
+        } else {
+            sub_limbs(&mut pos, &neg_sum);
+            Ok(dec(neg, &limbs_text(&pos)))
         }
-        for part in parts {
-            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(bad());
-            }
-            let mut carry: u64 = part.parse().map_err(|_| bad())?;
-            for l in limbs.iter_mut() {
-                let x = *l * 60 + carry;
-                *l = x % 1_000_000_000;
-                carry = x / 1_000_000_000;
-            }
-            while carry > 0 {
-                limbs.push(carry % 1_000_000_000);
-                carry /= 1_000_000_000;
-            }
-        }
-        while limbs.len() > 1 && limbs.last() == Some(&0) {
-            limbs.pop();
-        }
-        let mut text = limbs.last().unwrap().to_string();
-        for l in limbs.iter().rev().skip(1) {
-            text.push_str(&format!("{l:09}"));
-        }
-        Ok(dec(neg, &text))
-    } else if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
-        Err(bad())
     } else {
-        Ok(dec(neg, v))
+        let (pneg, digits) = py_int(v, 10).ok_or_else(bad)?;
+        Ok(dec(neg ^ pneg, digits))
     }
 }
 
@@ -413,13 +475,15 @@ fn construct_float(n: &Node) -> Result<Value, Error> {
             format!("invalid float '{}'", n.as_scalar().unwrap_or("")),
         )
     };
-    let raw = scalar(n)?.trim().replace('_', "").to_lowercase();
+    // PyYAML looks at the raw text; only the final `float()` call strips whitespace.
+    let raw = scalar(n)?.replace('_', "").to_lowercase();
     let (neg, v) = match raw.as_bytes().first() {
         Some(b'-') => (true, &raw[1..]),
         Some(b'+') => (false, &raw[1..]),
         Some(_) => (false, &raw[..]),
         None => return Err(bad()),
     };
+    let py_float = |s: &str| s.trim_matches(py_space).parse::<f64>().map_err(|_| bad());
     let sign = |x: f64| Value::Float(if neg { -x } else { x });
     if v == ".inf" {
         Ok(sign(f64::INFINITY))
@@ -429,12 +493,12 @@ fn construct_float(n: &Node) -> Result<Value, Error> {
         let mut total = 0.0;
         let mut base = 1.0;
         for part in v.split(':').rev() {
-            total += part.parse::<f64>().map_err(|_| bad())? * base;
+            total += py_float(part)? * base;
             base *= 60.0;
         }
         Ok(sign(total))
     } else {
-        v.parse::<f64>().map(sign).map_err(|_| bad())
+        py_float(v).map(sign)
     }
 }
 
@@ -491,7 +555,10 @@ fn construct_binary(n: &Node) -> Result<Value, Error> {
 
 fn construct_timestamp(n: &Node) -> Result<Value, Error> {
     let bad = |what: &str| cerr(None, n, format!("invalid timestamp: {what}"));
-    let t = timestamp_parts(scalar(n)?).ok_or_else(|| bad("bad format"))?;
+    // Python's `$` also matches before one trailing newline (`! |` scalars end in one).
+    let text = scalar(n)?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let t = timestamp_parts(text).ok_or_else(|| bad("bad format"))?;
     let leap = |y: u32| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
     let dim = match t.month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,

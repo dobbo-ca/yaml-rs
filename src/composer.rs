@@ -9,8 +9,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Deeper nesting is an error: PyYAML 6.0.3 on CPython 3.15 (recursion limit 1000) accepts
-/// 489..493 levels depending on the construct. Measured stack-safe in a 2 MiB thread.
+/// Deeper nesting is an error. At this limit the crate accepts 489..490 levels depending on the
+/// construct, never more than PyYAML 6.0.3 on CPython 3.15 does at the top of the stack
+/// (490..493). Parsing recurses: ~1 MiB of stack at the limit in release, ~6 MiB in debug.
 const MAX_DEPTH: usize = 491;
 
 struct Anchor {
