@@ -292,16 +292,12 @@ fn construct_bool(n: &Node) -> Result<Value, Error> {
     }
 }
 
-/// What Python's `int()`/`float()` strip: `str.isspace()`.
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
-}
-
 /// Python's `int(s, base)` for a string without underscores: surrounding whitespace, a sign, the
 /// base's own prefix (`0x` for 16, `0o` for 8, `0b` for 2; any case), then digits. Returns the
 /// sign and the digits. Digits beyond ASCII (Python accepts any Unicode decimal) are refused.
+/// Decimal text over `sys.int_max_str_digits` (4300) digits, leading zeros included, is refused.
 fn py_int(s: &str, base: u32) -> Option<(bool, &str)> {
-    let s = s.trim_matches(py_space);
+    let s = s.trim_matches(char::is_whitespace);
     let (neg, s) = match s.chars().next() {
         Some('-') => (true, &s[1..]),
         Some('+') => (false, &s[1..]),
@@ -317,7 +313,8 @@ fn py_int(s: &str, base: u32) -> Option<(bool, &str)> {
         Some(h) if h.eq_ignore_ascii_case(prefix) => &s[2..],
         _ => s,
     };
-    (!s.is_empty() && s.chars().all(|c| c.is_digit(base))).then_some((neg, s))
+    (!s.is_empty() && (base != 10 || s.len() <= 4300) && s.chars().all(|c| c.is_digit(base)))
+        .then_some((neg, s))
 }
 
 const LIMB: u64 = 1_000_000_000;
@@ -395,10 +392,6 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
     };
     let radix = |digits: &str, r: u32| -> Result<Value, Error> {
         let (dneg, digits) = py_int(digits, r).ok_or_else(bad)?;
-        // ponytail: O(n^2) radix conversion, so long literals are refused; use a bignum if needed.
-        if digits.len() > 4096 {
-            return Err(cerr(None, n, format!("integer too large '{raw}'")));
-        }
         Ok(dec(neg ^ dneg, &radix_to_decimal(digits, r)))
     };
     if v == "0" {
@@ -449,22 +442,28 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
 /// Decimal text of the unsigned integer `digits` in base `r` (2, 8 or 16).
 fn radix_to_decimal(digits: &str, r: u32) -> String {
     let mut limbs: Vec<u32> = vec![0]; // base 1e9, little endian
-    for c in digits.chars() {
-        let mut carry = c.to_digit(r).unwrap() as u64;
+    // Fold up to 30 bits of digits per pass over the limbs.
+    for chunk in digits.as_bytes().chunks(match r {
+        2 => 30,
+        8 => 10,
+        _ => 7,
+    }) {
+        let (mut mul, mut carry) = (1u64, 0u64);
+        for &c in chunk {
+            mul *= r as u64;
+            carry = carry * r as u64 + (c as char).to_digit(r).unwrap() as u64;
+        }
         for l in limbs.iter_mut() {
-            let x = *l as u64 * r as u64 + carry;
-            *l = (x % 1_000_000_000) as u32;
-            carry = x / 1_000_000_000;
+            let x = *l as u64 * mul + carry;
+            *l = (x % LIMB) as u32;
+            carry = x / LIMB;
         }
-        if carry > 0 {
-            limbs.push(carry as u32);
+        while carry > 0 {
+            limbs.push((carry % LIMB) as u32);
+            carry /= LIMB;
         }
     }
-    let mut out = limbs.last().unwrap().to_string();
-    for l in limbs.iter().rev().skip(1) {
-        out.push_str(&format!("{l:09}"));
-    }
-    out
+    limbs_text(&limbs)
 }
 
 fn construct_float(n: &Node) -> Result<Value, Error> {
@@ -483,18 +482,27 @@ fn construct_float(n: &Node) -> Result<Value, Error> {
         Some(_) => (false, &raw[..]),
         None => return Err(bad()),
     };
-    let py_float = |s: &str| s.trim_matches(py_space).parse::<f64>().map_err(|_| bad());
+    let py_float = |s: &str| {
+        s.trim_matches(char::is_whitespace)
+            .parse::<f64>()
+            .map_err(|_| bad())
+    };
     let sign = |x: f64| Value::Float(if neg { -x } else { x });
     if v == ".inf" {
         Ok(sign(f64::INFINITY))
     } else if v == ".nan" {
         Ok(Value::Float(f64::NAN))
     } else if v.contains(':') {
+        // Python multiplies each part by the exact int 60^k, converted to f64 once.
         let mut total = 0.0;
-        let mut base = 1.0;
+        let mut base = vec![1u32];
         for part in v.split(':').rev() {
-            total += py_float(part)? * base;
-            base *= 60.0;
+            let b: f64 = limbs_text(&base).parse().unwrap();
+            if b.is_infinite() {
+                return Err(cerr(None, n, "int too large to convert to float"));
+            }
+            total += py_float(part)? * b;
+            mul60_add(&mut base, &[]);
         }
         Ok(sign(total))
     } else {

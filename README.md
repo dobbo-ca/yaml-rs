@@ -93,9 +93,12 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * Implicit resolution exactly as PyYAML's `Resolver`:
   * `bool`: `yes/Yes/YES/no/.../true/.../false/.../on/.../off/...` (the case variants PyYAML lists)
   * `int`: decimal, `_` separators, `0b101`, `0x1F`, leading-zero octal (`017`; **not** `0o17`),
-    sexagesimal (`1:30`, `190:20:30`), arbitrary size (`BigInt` beyond `i64`; hex/binary/octal up to 4096 digits)
+    sexagesimal (`1:30`, `190:20:30`), arbitrary size (`BigInt` beyond `i64`; hex/binary/octal of any length). Decimal text, leading
+    zeros included and each sexagesimal part counted separately, is limited to 4300 digits, as
+    CPython's `sys.int_max_str_digits`
   * `float`: needs a dot (`1.`, `.5`, `1.5`); an exponent needs a sign (`1.5e+3`; `1e3` and
     `1.5e3` are strings); `.inf`, `-.inf`, `.nan`; sexagesimal floats
+    (an error past about 174 parts, where `60^k` no longer fits a float, as Python's `OverflowError`)
   * `null`: `~`, `null`, `Null`, `NULL`, empty
   * `timestamp`: `2001-12-14`, `2001-12-14t21:59:43.10-05:00`, `2001-12-14 21:59:43.10 -5`, ...
     (dates are validated; an impossible date is an error, as in Python)
