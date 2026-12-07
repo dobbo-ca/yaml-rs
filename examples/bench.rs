@@ -1,5 +1,5 @@
 //! Throughput bench: `cargo run --release --example bench [-- DIR] [--hash]`.
-//! Generates a synthetic corpus (k8s, compose, GitHub Actions, OpenAPI, flat config) plus any
+//! Generates a synthetic corpus (k8s, compose, GitHub Actions, OpenAPI, flat config, prose) plus any
 //! `.yaml`/`.yml` files under DIR (default: none), and reports compose/load MB/s and allocations.
 //! `--only=SUBSTR` filters entries, `--ms=N` sets the measuring time per phase (default 400). `--hash` prints an output fingerprint per corpus entry so before/after runs can be diffed.
 #[path = "../tests/support/mod.rs"]
@@ -120,6 +120,30 @@ fn flat(r: &mut Rng, target: usize) -> String {
     s
 }
 
+/// Long text values: quoted strings, block scalars and comments (descriptions, docs, scripts).
+fn prose(r: &mut Rng, target: usize) -> String {
+    let line = |r: &mut Rng, n: usize| (0..n).map(|_| r.pick(WORDS)).collect::<Vec<_>>().join(" ");
+    let mut s = String::new();
+    let mut i = 0;
+    while s.len() < target {
+        let (a, b, c) = (line(r, 30), line(r, 25), line(r, 40));
+        s += &format!(
+            "# {a}
+entry_{i}:
+  summary: \"{a}\"
+  note: '{b}'
+  body: |
+    {c}
+    {b}
+    {a}
+  text: {c}
+"
+        );
+        i += 1;
+    }
+    s
+}
+
 fn bench<T>(f: impl Fn() -> T, bytes: usize, ms: u64) -> (f64, usize) {
     let a0 = ALLOCS.load(Relaxed);
     drop(f());
@@ -172,6 +196,7 @@ fn main() {
         corpus.push((format!("gha-{label}"), gha(&mut r, sz)));
         corpus.push((format!("openapi-{label}"), openapi(&mut r, sz)));
         corpus.push((format!("flat-{label}"), flat(&mut r, sz)));
+        corpus.push((format!("prose-{label}"), prose(&mut r, sz)));
     }
     // Real files: concatenated into one entry per size class so small files are measurable.
     let mut files = Vec::new();
@@ -182,15 +207,15 @@ fn main() {
     let mut disk = String::new();
     let mut n = 0;
     for p in &files {
-        if let Ok(t) = std::fs::read_to_string(p) {
-            if yaml_rs::compose_all(&t).is_ok() {
-                disk += &t;
-                if !t.ends_with('\n') {
-                    disk.push('\n');
-                }
-                disk += "---\n";
-                n += 1;
+        if let Ok(t) = std::fs::read_to_string(p)
+            && yaml_rs::compose_all(&t).is_ok()
+        {
+            disk += &t;
+            if !t.ends_with('\n') {
+                disk.push('\n');
             }
+            disk += "---\n";
+            n += 1;
         }
     }
     if n > 0 {
