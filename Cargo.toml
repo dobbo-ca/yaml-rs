@@ -1,0 +1,16 @@
+[package]
+name = "yaml-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Pure-Rust YAML 1.1 parser matching the subset of PyYAML's SafeLoader that graphify uses: node tree with marks plus a value view"
+license = "MIT"
+repository = "https://github.com/dobbo-ca/yaml-rs"
+readme = "README.md"
+keywords = ["yaml", "parser", "pyyaml"]
+categories = ["parser-implementations"]
+
+[lib]
+name = "yaml_rs"
+
+[dependencies]
