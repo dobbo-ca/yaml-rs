@@ -1,0 +1,1416 @@
+//! Tokenizer: a port of PyYAML's `Reader` + `Scanner` (YAML 1.1).
+
+use crate::error::{Error, ErrorKind, Mark, Res, repr};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum T {
+    StreamStart,
+    StreamEnd,
+    Directive,
+    DocStart,
+    DocEnd,
+    BlockSeqStart,
+    BlockMapStart,
+    BlockEnd,
+    FlowSeqStart,
+    FlowMapStart,
+    FlowSeqEnd,
+    FlowMapEnd,
+    Key,
+    Value,
+    BlockEntry,
+    FlowEntry,
+    Alias,
+    Anchor,
+    Tag,
+    Scalar,
+}
+
+impl T {
+    pub fn id(self) -> &'static str {
+        match self {
+            T::StreamStart => "<stream start>",
+            T::StreamEnd => "<stream end>",
+            T::Directive => "<directive>",
+            T::DocStart => "<document start>",
+            T::DocEnd => "<document end>",
+            T::BlockSeqStart => "<block sequence start>",
+            T::BlockMapStart => "<block mapping start>",
+            T::BlockEnd => "<block end>",
+            T::FlowSeqStart => "[",
+            T::FlowMapStart => "{",
+            T::FlowSeqEnd => "]",
+            T::FlowMapEnd => "}",
+            T::Key => "?",
+            T::Value => ":",
+            T::BlockEntry => "-",
+            T::FlowEntry => ",",
+            T::Alias => "<alias>",
+            T::Anchor => "<anchor>",
+            T::Tag => "<tag>",
+            T::Scalar => "<scalar>",
+        }
+    }
+}
+
+/// Presentation style of a scalar, as PyYAML's `ScalarNode.style` (`None`, `'`, `"`, `|`, `>`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScalarStyle {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+    Folded,
+}
+
+pub(crate) enum Payload {
+    None,
+    /// Anchor or alias name.
+    Text(String),
+    Tag {
+        handle: Option<String>,
+        suffix: String,
+    },
+    /// `%YAML major minor` (`a`, `b` = digits) or `%TAG handle prefix`; other names carry empty strings.
+    Directive {
+        name: String,
+        a: String,
+        b: String,
+    },
+    Scalar {
+        value: String,
+        plain: bool,
+        style: ScalarStyle,
+    },
+}
+
+pub(crate) struct Token {
+    pub t: T,
+    pub start: Mark,
+    pub end: Mark,
+    pub p: Payload,
+}
+
+struct SimpleKey {
+    level: i32,
+    token_number: usize,
+    required: bool,
+    index: usize,
+    line: usize,
+    mark: Mark,
+}
+
+pub(crate) struct Scanner {
+    chars: Vec<char>,
+    pointer: usize,
+    index: usize,
+    line: usize,
+    column: usize,
+    done: bool,
+    flow_level: i32,
+    tokens: VecDeque<Token>,
+    tokens_taken: usize,
+    indent: i64,
+    indents: Vec<i64>,
+    allow_simple_key: bool,
+    keys: Vec<SimpleKey>,
+}
+
+fn is_breakz(c: char) -> bool {
+    matches!(c, '\0' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+fn is_blankz(c: char) -> bool {
+    c == ' ' || c == '\t' || is_breakz(c)
+}
+fn is_spacez(c: char) -> bool {
+    c == ' ' || is_breakz(c)
+}
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+fn reader_error(chars: &[char], at: usize, c: char) -> Box<Error> {
+    let (mut line, mut column) = (0, 0);
+    for (i, &ch) in chars[..at].iter().enumerate() {
+        if matches!(ch, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
+            || (ch == '\r' && chars.get(i + 1) != Some(&'\n'))
+        {
+            line += 1;
+            column = 0;
+        } else if ch != '\u{feff}' {
+            column += 1;
+        }
+    }
+    Box::new(Error::new(
+        ErrorKind::Reader,
+        None,
+        None,
+        format!(
+            "unacceptable character #x{:04x}: special characters are not allowed",
+            c as u32
+        ),
+        Some(Mark {
+            index: at,
+            line,
+            column,
+        }),
+    ))
+}
+
+fn check_printable(chars: &[char]) -> Res<()> {
+    for (i, &c) in chars.iter().enumerate() {
+        let ok = matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}');
+        if !ok {
+            return Err(reader_error(chars, i, c));
+        }
+    }
+    Ok(())
+}
+
+impl Scanner {
+    pub fn new(text: &str) -> Res<Scanner> {
+        let chars: Vec<char> = text.chars().collect();
+        check_printable(&chars)?;
+        let mut s = Scanner {
+            chars,
+            pointer: 0,
+            index: 0,
+            line: 0,
+            column: 0,
+            done: false,
+            flow_level: 0,
+            tokens: VecDeque::new(),
+            tokens_taken: 0,
+            indent: -1,
+            indents: Vec::new(),
+            allow_simple_key: true,
+            keys: Vec::new(),
+        };
+        let m = s.mark();
+        s.push(T::StreamStart, m, m);
+        Ok(s)
+    }
+
+    // ---- reader ----
+
+    fn peek(&self, k: usize) -> char {
+        self.chars.get(self.pointer + k).copied().unwrap_or('\0')
+    }
+
+    fn prefix(&self, n: usize) -> String {
+        let end = (self.pointer + n).min(self.chars.len());
+        self.chars[self.pointer..end].iter().collect()
+    }
+
+    fn forward(&mut self, n: usize) {
+        for _ in 0..n {
+            let ch = self.chars[self.pointer];
+            self.pointer += 1;
+            self.index += 1;
+            if matches!(ch, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
+                || (ch == '\r' && self.peek(0) != '\n')
+            {
+                self.line += 1;
+                self.column = 0;
+            } else if ch != '\u{feff}' {
+                self.column += 1;
+            }
+        }
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            index: self.index,
+            line: self.line,
+            column: self.column,
+        }
+    }
+
+    fn err(&self, ctx: Option<&str>, cm: Option<Mark>, problem: impl Into<String>) -> Box<Error> {
+        Box::new(Error::new(
+            ErrorKind::Scanner,
+            ctx,
+            cm,
+            problem,
+            Some(self.mark()),
+        ))
+    }
+
+    fn push(&mut self, t: T, start: Mark, end: Mark) {
+        self.tokens.push_back(Token {
+            t,
+            start,
+            end,
+            p: Payload::None,
+        });
+    }
+
+    // ---- token queue ----
+
+    pub fn peek_token(&mut self) -> Res<&Token> {
+        while self.need_more_tokens()? {
+            self.fetch_more_tokens()?;
+        }
+        Ok(&self.tokens[0])
+    }
+
+    pub fn get_token(&mut self) -> Res<Token> {
+        while self.need_more_tokens()? {
+            self.fetch_more_tokens()?;
+        }
+        self.tokens_taken += 1;
+        Ok(self.tokens.pop_front().expect("token queued"))
+    }
+
+    fn need_more_tokens(&mut self) -> Res<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        if self.tokens.is_empty() {
+            return Ok(true);
+        }
+        self.stale_possible_simple_keys()?;
+        Ok(self.keys.iter().map(|k| k.token_number).min() == Some(self.tokens_taken))
+    }
+
+    fn fetch_more_tokens(&mut self) -> Res<()> {
+        self.scan_to_next_token();
+        self.stale_possible_simple_keys()?;
+        self.unwind_indent(self.column as i64);
+        let ch = self.peek(0);
+        match ch {
+            '\0' => return self.fetch_stream_end(),
+            '%' if self.column == 0 => return self.fetch_directive(),
+            '-' if self.check_document_indicator('-') => {
+                return self.fetch_document_indicator(T::DocStart);
+            }
+            '.' if self.check_document_indicator('.') => {
+                return self.fetch_document_indicator(T::DocEnd);
+            }
+            '[' => return self.fetch_flow_collection_start(T::FlowSeqStart),
+            '{' => return self.fetch_flow_collection_start(T::FlowMapStart),
+            ']' => return self.fetch_flow_collection_end(T::FlowSeqEnd),
+            '}' => return self.fetch_flow_collection_end(T::FlowMapEnd),
+            ',' => return self.fetch_flow_entry(),
+            '-' if is_blankz(self.peek(1)) => return self.fetch_block_entry(),
+            '?' if self.flow_level > 0 || is_blankz(self.peek(1)) => return self.fetch_key(),
+            ':' if self.flow_level > 0 || is_blankz(self.peek(1)) => return self.fetch_value(),
+            '*' => return self.fetch_anchor(true),
+            '&' => return self.fetch_anchor(false),
+            '!' => return self.fetch_tag(),
+            '|' if self.flow_level == 0 => return self.fetch_block_scalar(false),
+            '>' if self.flow_level == 0 => return self.fetch_block_scalar(true),
+            '\'' => return self.fetch_flow_scalar(false),
+            '"' => return self.fetch_flow_scalar(true),
+            _ => {}
+        }
+        if self.check_plain() {
+            return self.fetch_plain();
+        }
+        Err(self.err(
+            Some("while scanning for the next token"),
+            None,
+            format!("found character {} that cannot start any token", repr(ch)),
+        ))
+    }
+
+    // ---- simple keys ----
+
+    fn stale_possible_simple_keys(&mut self) -> Res<()> {
+        let (line, index) = (self.line, self.index);
+        let mut i = 0;
+        while i < self.keys.len() {
+            let k = &self.keys[i];
+            if k.line != line || index - k.index > 1024 {
+                if k.required {
+                    return Err(self.err(
+                        Some("while scanning a simple key"),
+                        Some(k.mark),
+                        "could not find expected ':'",
+                    ));
+                }
+                self.keys.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_possible_simple_key(&mut self) -> Res<()> {
+        let required = self.flow_level == 0 && self.indent == self.column as i64;
+        if self.allow_simple_key {
+            self.remove_possible_simple_key()?;
+            self.keys.push(SimpleKey {
+                level: self.flow_level,
+                token_number: self.tokens_taken + self.tokens.len(),
+                required,
+                index: self.index,
+                line: self.line,
+                mark: self.mark(),
+            });
+        }
+        Ok(())
+    }
+
+    fn remove_possible_simple_key(&mut self) -> Res<()> {
+        if let Some(pos) = self.keys.iter().position(|k| k.level == self.flow_level) {
+            let k = &self.keys[pos];
+            if k.required {
+                return Err(self.err(
+                    Some("while scanning a simple key"),
+                    Some(k.mark),
+                    "could not find expected ':'",
+                ));
+            }
+            self.keys.remove(pos);
+        }
+        Ok(())
+    }
+
+    // ---- indentation ----
+
+    fn unwind_indent(&mut self, column: i64) {
+        if self.flow_level > 0 {
+            return;
+        }
+        while self.indent > column {
+            let m = self.mark();
+            self.indent = self.indents.pop().expect("indent stack");
+            self.push(T::BlockEnd, m, m);
+        }
+    }
+
+    fn add_indent(&mut self, column: i64) -> bool {
+        if self.indent < column {
+            self.indents.push(self.indent);
+            self.indent = column;
+            true
+        } else {
+            false
+        }
+    }
+
+    // ---- fetchers ----
+
+    fn fetch_stream_end(&mut self) -> Res<()> {
+        self.unwind_indent(-1);
+        self.remove_possible_simple_key()?;
+        self.allow_simple_key = false;
+        self.keys.clear();
+        let m = self.mark();
+        self.push(T::StreamEnd, m, m);
+        self.done = true;
+        Ok(())
+    }
+
+    fn fetch_directive(&mut self) -> Res<()> {
+        self.unwind_indent(-1);
+        self.remove_possible_simple_key()?;
+        self.allow_simple_key = false;
+        let t = self.scan_directive()?;
+        self.tokens.push_back(t);
+        Ok(())
+    }
+
+    fn fetch_document_indicator(&mut self, t: T) -> Res<()> {
+        self.unwind_indent(-1);
+        self.remove_possible_simple_key()?;
+        self.allow_simple_key = false;
+        let s = self.mark();
+        self.forward(3);
+        let e = self.mark();
+        self.push(t, s, e);
+        Ok(())
+    }
+
+    fn fetch_flow_collection_start(&mut self, t: T) -> Res<()> {
+        self.save_possible_simple_key()?;
+        self.flow_level += 1;
+        self.allow_simple_key = true;
+        let s = self.mark();
+        self.forward(1);
+        let e = self.mark();
+        self.push(t, s, e);
+        Ok(())
+    }
+
+    fn fetch_flow_collection_end(&mut self, t: T) -> Res<()> {
+        self.remove_possible_simple_key()?;
+        self.flow_level -= 1;
+        self.allow_simple_key = false;
+        let s = self.mark();
+        self.forward(1);
+        let e = self.mark();
+        self.push(t, s, e);
+        Ok(())
+    }
+
+    fn fetch_flow_entry(&mut self) -> Res<()> {
+        self.allow_simple_key = true;
+        self.remove_possible_simple_key()?;
+        let s = self.mark();
+        self.forward(1);
+        let e = self.mark();
+        self.push(T::FlowEntry, s, e);
+        Ok(())
+    }
+
+    fn fetch_block_entry(&mut self) -> Res<()> {
+        if self.flow_level == 0 {
+            if !self.allow_simple_key {
+                return Err(self.err(None, None, "sequence entries are not allowed here"));
+            }
+            if self.add_indent(self.column as i64) {
+                let m = self.mark();
+                self.push(T::BlockSeqStart, m, m);
+            }
+        }
+        self.allow_simple_key = true;
+        self.remove_possible_simple_key()?;
+        let s = self.mark();
+        self.forward(1);
+        let e = self.mark();
+        self.push(T::BlockEntry, s, e);
+        Ok(())
+    }
+
+    fn fetch_key(&mut self) -> Res<()> {
+        if self.flow_level == 0 {
+            if !self.allow_simple_key {
+                return Err(self.err(None, None, "mapping keys are not allowed here"));
+            }
+            if self.add_indent(self.column as i64) {
+                let m = self.mark();
+                self.push(T::BlockMapStart, m, m);
+            }
+        }
+        self.allow_simple_key = self.flow_level == 0;
+        self.remove_possible_simple_key()?;
+        let s = self.mark();
+        self.forward(1);
+        let e = self.mark();
+        self.push(T::Key, s, e);
+        Ok(())
+    }
+
+    fn fetch_value(&mut self) -> Res<()> {
+        if let Some(pos) = self.keys.iter().position(|k| k.level == self.flow_level) {
+            let key = self.keys.remove(pos);
+            let at = key.token_number - self.tokens_taken;
+            self.tokens.insert(
+                at,
+                Token {
+                    t: T::Key,
+                    start: key.mark,
+                    end: key.mark,
+                    p: Payload::None,
+                },
+            );
+            if self.flow_level == 0 && self.add_indent(key.mark.column as i64) {
+                self.tokens.insert(
+                    at,
+                    Token {
+                        t: T::BlockMapStart,
+                        start: key.mark,
+                        end: key.mark,
+                        p: Payload::None,
+                    },
+                );
+            }
+            self.allow_simple_key = false;
+        } else {
+            if self.flow_level == 0 {
+                if !self.allow_simple_key {
+                    return Err(self.err(None, None, "mapping values are not allowed here"));
+                }
+                if self.add_indent(self.column as i64) {
+                    let m = self.mark();
+                    self.push(T::BlockMapStart, m, m);
+                }
+            }
+            self.allow_simple_key = self.flow_level == 0;
+            self.remove_possible_simple_key()?;
+        }
+        let s = self.mark();
+        self.forward(1);
+        let e = self.mark();
+        self.push(T::Value, s, e);
+        Ok(())
+    }
+
+    fn fetch_anchor(&mut self, alias: bool) -> Res<()> {
+        self.save_possible_simple_key()?;
+        self.allow_simple_key = false;
+        let t = self.scan_anchor(alias)?;
+        self.tokens.push_back(t);
+        Ok(())
+    }
+
+    fn fetch_tag(&mut self) -> Res<()> {
+        self.save_possible_simple_key()?;
+        self.allow_simple_key = false;
+        let t = self.scan_tag()?;
+        self.tokens.push_back(t);
+        Ok(())
+    }
+
+    fn fetch_block_scalar(&mut self, folded: bool) -> Res<()> {
+        self.allow_simple_key = true;
+        self.remove_possible_simple_key()?;
+        let t = self.scan_block_scalar(folded)?;
+        self.tokens.push_back(t);
+        Ok(())
+    }
+
+    fn fetch_flow_scalar(&mut self, double: bool) -> Res<()> {
+        self.save_possible_simple_key()?;
+        self.allow_simple_key = false;
+        let t = self.scan_flow_scalar(double)?;
+        self.tokens.push_back(t);
+        Ok(())
+    }
+
+    fn fetch_plain(&mut self) -> Res<()> {
+        self.save_possible_simple_key()?;
+        self.allow_simple_key = false;
+        let t = self.scan_plain()?;
+        self.tokens.push_back(t);
+        Ok(())
+    }
+
+    // ---- checkers ----
+
+    fn check_document_indicator(&self, c: char) -> bool {
+        self.column == 0
+            && self.peek(0) == c
+            && self.peek(1) == c
+            && self.peek(2) == c
+            && is_blankz(self.peek(3))
+    }
+
+    fn check_plain(&self) -> bool {
+        let ch = self.peek(0);
+        !(is_blankz(ch) || "-?:,[]{}#&*!|>'\"%@`".contains(ch))
+            || (!is_blankz(self.peek(1))
+                && (ch == '-' || (self.flow_level == 0 && (ch == '?' || ch == ':'))))
+    }
+
+    // ---- scanners ----
+
+    fn scan_to_next_token(&mut self) {
+        if self.index == 0 && self.peek(0) == '\u{feff}' {
+            self.forward(1);
+        }
+        loop {
+            while self.peek(0) == ' ' {
+                self.forward(1);
+            }
+            if self.peek(0) == '#' {
+                while !is_breakz(self.peek(0)) {
+                    self.forward(1);
+                }
+            }
+            if !self.scan_line_break().is_empty() {
+                if self.flow_level == 0 {
+                    self.allow_simple_key = true;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn scan_line_break(&mut self) -> String {
+        match self.peek(0) {
+            '\r' | '\n' | '\u{85}' => {
+                if self.peek(0) == '\r' && self.peek(1) == '\n' {
+                    self.forward(2);
+                } else {
+                    self.forward(1);
+                }
+                "\n".into()
+            }
+            c @ ('\u{2028}' | '\u{2029}') => {
+                self.forward(1);
+                c.to_string()
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn scan_directive(&mut self) -> Res<Token> {
+        let start = self.mark();
+        self.forward(1);
+        let name = self.scan_directive_name(start)?;
+        let (mut a, mut b) = (String::new(), String::new());
+        let end;
+        if name == "YAML" {
+            while self.peek(0) == ' ' {
+                self.forward(1);
+            }
+            a = self.scan_yaml_directive_number(start)?;
+            if self.peek(0) != '.' {
+                return Err(self.err(
+                    Some("while scanning a directive"),
+                    Some(start),
+                    format!("expected a digit or '.', but found {}", repr(self.peek(0))),
+                ));
+            }
+            self.forward(1);
+            b = self.scan_yaml_directive_number(start)?;
+            if !is_spacez(self.peek(0)) {
+                return Err(self.err(
+                    Some("while scanning a directive"),
+                    Some(start),
+                    format!("expected a digit or ' ', but found {}", repr(self.peek(0))),
+                ));
+            }
+            end = self.mark();
+        } else if name == "TAG" {
+            while self.peek(0) == ' ' {
+                self.forward(1);
+            }
+            a = self.scan_tag_handle("directive", start)?;
+            if self.peek(0) != ' ' {
+                return Err(self.err(
+                    Some("while scanning a directive"),
+                    Some(start),
+                    format!("expected ' ', but found {}", repr(self.peek(0))),
+                ));
+            }
+            while self.peek(0) == ' ' {
+                self.forward(1);
+            }
+            b = self.scan_tag_uri("directive", start)?;
+            if !is_spacez(self.peek(0)) {
+                return Err(self.err(
+                    Some("while scanning a directive"),
+                    Some(start),
+                    format!("expected ' ', but found {}", repr(self.peek(0))),
+                ));
+            }
+            end = self.mark();
+        } else {
+            end = self.mark();
+            while !is_breakz(self.peek(0)) {
+                self.forward(1);
+            }
+        }
+        // scan_directive_ignored_line
+        while self.peek(0) == ' ' {
+            self.forward(1);
+        }
+        if self.peek(0) == '#' {
+            while !is_breakz(self.peek(0)) {
+                self.forward(1);
+            }
+        }
+        if !is_breakz(self.peek(0)) {
+            return Err(self.err(
+                Some("while scanning a directive"),
+                Some(start),
+                format!(
+                    "expected a comment or a line break, but found {}",
+                    repr(self.peek(0))
+                ),
+            ));
+        }
+        self.scan_line_break();
+        Ok(Token {
+            t: T::Directive,
+            start,
+            end,
+            p: Payload::Directive { name, a, b },
+        })
+    }
+
+    fn scan_directive_name(&mut self, start: Mark) -> Res<String> {
+        let mut len = 0;
+        while is_word(self.peek(len)) {
+            len += 1;
+        }
+        if len == 0 {
+            return Err(self.err(
+                Some("while scanning a directive"),
+                Some(start),
+                format!(
+                    "expected alphabetic or numeric character, but found {}",
+                    repr(self.peek(0))
+                ),
+            ));
+        }
+        let v = self.prefix(len);
+        self.forward(len);
+        if !is_spacez(self.peek(0)) {
+            return Err(self.err(
+                Some("while scanning a directive"),
+                Some(start),
+                format!(
+                    "expected alphabetic or numeric character, but found {}",
+                    repr(self.peek(0))
+                ),
+            ));
+        }
+        Ok(v)
+    }
+
+    fn scan_yaml_directive_number(&mut self, start: Mark) -> Res<String> {
+        if !self.peek(0).is_ascii_digit() {
+            return Err(self.err(
+                Some("while scanning a directive"),
+                Some(start),
+                format!("expected a digit, but found {}", repr(self.peek(0))),
+            ));
+        }
+        let mut len = 0;
+        while self.peek(len).is_ascii_digit() {
+            len += 1;
+        }
+        let v = self.prefix(len);
+        self.forward(len);
+        Ok(v)
+    }
+
+    fn scan_anchor(&mut self, alias: bool) -> Res<Token> {
+        let start = self.mark();
+        let name = if alias { "alias" } else { "anchor" };
+        self.forward(1);
+        let mut len = 0;
+        while is_word(self.peek(len)) {
+            len += 1;
+        }
+        let ctx = format!("while scanning an {name}");
+        if len == 0 {
+            return Err(self.err(
+                Some(&ctx),
+                Some(start),
+                format!(
+                    "expected alphabetic or numeric character, but found {}",
+                    repr(self.peek(0))
+                ),
+            ));
+        }
+        let value = self.prefix(len);
+        self.forward(len);
+        let ch = self.peek(0);
+        if !(is_blankz(ch) || "?:,]}%@`".contains(ch)) {
+            return Err(self.err(
+                Some(&ctx),
+                Some(start),
+                format!(
+                    "expected alphabetic or numeric character, but found {}",
+                    repr(ch)
+                ),
+            ));
+        }
+        let t = if alias { T::Alias } else { T::Anchor };
+        Ok(Token {
+            t,
+            start,
+            end: self.mark(),
+            p: Payload::Text(value),
+        })
+    }
+
+    fn scan_tag(&mut self) -> Res<Token> {
+        let start = self.mark();
+        let mut ch = self.peek(1);
+        let handle;
+        let suffix;
+        if ch == '<' {
+            handle = None;
+            self.forward(2);
+            suffix = self.scan_tag_uri("tag", start)?;
+            if self.peek(0) != '>' {
+                return Err(self.err(
+                    Some("while parsing a tag"),
+                    Some(start),
+                    format!("expected '>', but found {}", repr(self.peek(0))),
+                ));
+            }
+            self.forward(1);
+        } else if is_blankz(ch) {
+            handle = None;
+            suffix = "!".to_string();
+            self.forward(1);
+        } else {
+            let mut len = 1;
+            let mut use_handle = false;
+            while !is_spacez(ch) {
+                if ch == '!' {
+                    use_handle = true;
+                    break;
+                }
+                len += 1;
+                ch = self.peek(len);
+            }
+            if use_handle {
+                handle = Some(self.scan_tag_handle("tag", start)?);
+            } else {
+                handle = Some("!".to_string());
+                self.forward(1);
+            }
+            suffix = self.scan_tag_uri("tag", start)?;
+        }
+        if !is_spacez(self.peek(0)) {
+            return Err(self.err(
+                Some("while scanning a tag"),
+                Some(start),
+                format!("expected ' ', but found {}", repr(self.peek(0))),
+            ));
+        }
+        Ok(Token {
+            t: T::Tag,
+            start,
+            end: self.mark(),
+            p: Payload::Tag { handle, suffix },
+        })
+    }
+
+    fn scan_tag_handle(&mut self, name: &str, start: Mark) -> Res<String> {
+        let ctx = format!("while scanning a {name}");
+        if self.peek(0) != '!' {
+            return Err(self.err(
+                Some(&ctx),
+                Some(start),
+                format!("expected '!', but found {}", repr(self.peek(0))),
+            ));
+        }
+        let mut len = 1;
+        if self.peek(1) != ' ' {
+            while is_word(self.peek(len)) {
+                len += 1;
+            }
+            if self.peek(len) != '!' {
+                self.forward(len);
+                return Err(self.err(
+                    Some(&ctx),
+                    Some(start),
+                    format!("expected '!', but found {}", repr(self.peek(0))),
+                ));
+            }
+            len += 1;
+        }
+        let v = self.prefix(len);
+        self.forward(len);
+        Ok(v)
+    }
+
+    fn scan_tag_uri(&mut self, name: &str, start: Mark) -> Res<String> {
+        let mut out = String::new();
+        let mut len = 0;
+        let mut ch = self.peek(0);
+        while ch.is_ascii_alphanumeric() || "-;/?:@&=+$,_.!~*'()[]%".contains(ch) {
+            if ch == '%' {
+                out.push_str(&self.prefix(len));
+                self.forward(len);
+                len = 0;
+                out.push_str(&self.scan_uri_escapes(name, start)?);
+            } else {
+                len += 1;
+            }
+            ch = self.peek(len);
+        }
+        if len > 0 {
+            out.push_str(&self.prefix(len));
+            self.forward(len);
+        }
+        if out.is_empty() {
+            return Err(self.err(
+                Some(&format!("while parsing a {name}")),
+                Some(start),
+                format!("expected URI, but found {}", repr(self.peek(0))),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn scan_uri_escapes(&mut self, name: &str, start: Mark) -> Res<String> {
+        let ctx = format!("while scanning a {name}");
+        let mut bytes = Vec::new();
+        let m = self.mark();
+        while self.peek(0) == '%' {
+            self.forward(1);
+            for k in 0..2 {
+                if !self.peek(k).is_ascii_hexdigit() {
+                    return Err(self.err(
+                        Some(&ctx),
+                        Some(start),
+                        format!(
+                            "expected URI escape sequence of 2 hexdecimal numbers, but found {}",
+                            repr(self.peek(k))
+                        ),
+                    ));
+                }
+            }
+            bytes.push(u8::from_str_radix(&self.prefix(2), 16).expect("hex"));
+            self.forward(2);
+        }
+        String::from_utf8(bytes).map_err(|e| {
+            Box::new(Error::new(
+                ErrorKind::Scanner,
+                Some(&ctx),
+                Some(start),
+                format!("cannot decode URI escape sequence: {e}"),
+                Some(m),
+            ))
+        })
+    }
+
+    fn scan_block_scalar(&mut self, folded: bool) -> Res<Token> {
+        let start = self.mark();
+        self.forward(1);
+        // indicators
+        let ctx = "while scanning a block scalar";
+        let mut chomping: Option<bool> = None;
+        let mut increment: Option<usize> = None;
+        let bad_inc = |s: &Scanner| {
+            s.err(
+                Some(ctx),
+                Some(start),
+                "expected indentation indicator in the range 1-9, but found 0",
+            )
+        };
+        let ch = self.peek(0);
+        if ch == '+' || ch == '-' {
+            chomping = Some(ch == '+');
+            self.forward(1);
+            let d = self.peek(0);
+            if d.is_ascii_digit() {
+                let n = d as usize - '0' as usize;
+                if n == 0 {
+                    return Err(bad_inc(self));
+                }
+                increment = Some(n);
+                self.forward(1);
+            }
+        } else if ch.is_ascii_digit() {
+            let n = ch as usize - '0' as usize;
+            if n == 0 {
+                return Err(bad_inc(self));
+            }
+            increment = Some(n);
+            self.forward(1);
+            let c = self.peek(0);
+            if c == '+' || c == '-' {
+                chomping = Some(c == '+');
+                self.forward(1);
+            }
+        }
+        if !is_spacez(self.peek(0)) {
+            return Err(self.err(
+                Some(ctx),
+                Some(start),
+                format!(
+                    "expected chomping or indentation indicators, but found {}",
+                    repr(self.peek(0))
+                ),
+            ));
+        }
+        // ignored line
+        while self.peek(0) == ' ' {
+            self.forward(1);
+        }
+        if self.peek(0) == '#' {
+            while !is_breakz(self.peek(0)) {
+                self.forward(1);
+            }
+        }
+        if !is_breakz(self.peek(0)) {
+            return Err(self.err(
+                Some(ctx),
+                Some(start),
+                format!(
+                    "expected a comment or a line break, but found {}",
+                    repr(self.peek(0))
+                ),
+            ));
+        }
+        self.scan_line_break();
+
+        let min_indent = (self.indent + 1).max(1) as usize;
+        let mut chunks = String::new();
+        let (mut breaks, mut end);
+        let indent;
+        match increment {
+            None => {
+                // scan_block_scalar_indentation
+                let mut b = String::new();
+                let mut max_indent = 0;
+                end = self.mark();
+                while matches!(
+                    self.peek(0),
+                    ' ' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                ) {
+                    if self.peek(0) != ' ' {
+                        b.push_str(&self.scan_line_break());
+                        end = self.mark();
+                    } else {
+                        self.forward(1);
+                        max_indent = max_indent.max(self.column);
+                    }
+                }
+                breaks = b;
+                indent = min_indent.max(max_indent);
+            }
+            Some(inc) => {
+                indent = min_indent + inc - 1;
+                (breaks, end) = self.scan_block_scalar_breaks(indent);
+            }
+        }
+        let mut line_break = String::new();
+        while self.column == indent && self.peek(0) != '\0' {
+            chunks.push_str(&breaks);
+            let leading_non_space = !matches!(self.peek(0), ' ' | '\t');
+            let mut len = 0;
+            while !is_breakz(self.peek(len)) {
+                len += 1;
+            }
+            chunks.push_str(&self.prefix(len));
+            self.forward(len);
+            line_break = self.scan_line_break();
+            (breaks, end) = self.scan_block_scalar_breaks(indent);
+            if self.column == indent && self.peek(0) != '\0' {
+                if folded
+                    && line_break == "\n"
+                    && leading_non_space
+                    && !matches!(self.peek(0), ' ' | '\t')
+                {
+                    if breaks.is_empty() {
+                        chunks.push(' ');
+                    }
+                } else {
+                    chunks.push_str(&line_break);
+                }
+            } else {
+                break;
+            }
+        }
+        if chomping != Some(false) {
+            chunks.push_str(&line_break);
+        }
+        if chomping == Some(true) {
+            chunks.push_str(&breaks);
+        }
+        let style = if folded {
+            ScalarStyle::Folded
+        } else {
+            ScalarStyle::Literal
+        };
+        Ok(Token {
+            t: T::Scalar,
+            start,
+            end,
+            p: Payload::Scalar {
+                value: chunks,
+                plain: false,
+                style,
+            },
+        })
+    }
+
+    fn scan_block_scalar_breaks(&mut self, indent: usize) -> (String, Mark) {
+        let mut chunks = String::new();
+        let mut end = self.mark();
+        while self.column < indent && self.peek(0) == ' ' {
+            self.forward(1);
+        }
+        while matches!(
+            self.peek(0),
+            '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        ) {
+            chunks.push_str(&self.scan_line_break());
+            end = self.mark();
+            while self.column < indent && self.peek(0) == ' ' {
+                self.forward(1);
+            }
+        }
+        (chunks, end)
+    }
+
+    fn scan_flow_scalar(&mut self, double: bool) -> Res<Token> {
+        let start = self.mark();
+        let quote = self.peek(0);
+        self.forward(1);
+        let mut chunks = String::new();
+        self.scan_flow_scalar_non_spaces(double, start, &mut chunks)?;
+        while self.peek(0) != quote {
+            self.scan_flow_scalar_spaces(start, &mut chunks)?;
+            self.scan_flow_scalar_non_spaces(double, start, &mut chunks)?;
+        }
+        self.forward(1);
+        let style = if double {
+            ScalarStyle::DoubleQuoted
+        } else {
+            ScalarStyle::SingleQuoted
+        };
+        Ok(Token {
+            t: T::Scalar,
+            start,
+            end: self.mark(),
+            p: Payload::Scalar {
+                value: chunks,
+                plain: false,
+                style,
+            },
+        })
+    }
+
+    fn scan_flow_scalar_non_spaces(
+        &mut self,
+        double: bool,
+        start: Mark,
+        out: &mut String,
+    ) -> Res<()> {
+        let ctx = "while scanning a double-quoted scalar";
+        loop {
+            let mut len = 0;
+            while !matches!(
+                self.peek(len),
+                '\'' | '"'
+                    | '\\'
+                    | '\0'
+                    | ' '
+                    | '\t'
+                    | '\r'
+                    | '\n'
+                    | '\u{85}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+            ) {
+                len += 1;
+            }
+            if len > 0 {
+                out.push_str(&self.prefix(len));
+                self.forward(len);
+            }
+            let ch = self.peek(0);
+            if !double && ch == '\'' && self.peek(1) == '\'' {
+                out.push('\'');
+                self.forward(2);
+            } else if (double && ch == '\'') || (!double && (ch == '"' || ch == '\\')) {
+                out.push(ch);
+                self.forward(1);
+            } else if double && ch == '\\' {
+                self.forward(1);
+                let ch = self.peek(0);
+                let simple = match ch {
+                    '0' => Some('\0'),
+                    'a' => Some('\x07'),
+                    'b' => Some('\x08'),
+                    't' | '\t' => Some('\t'),
+                    'n' => Some('\n'),
+                    'v' => Some('\x0b'),
+                    'f' => Some('\x0c'),
+                    'r' => Some('\r'),
+                    'e' => Some('\x1b'),
+                    ' ' => Some(' '),
+                    '"' => Some('"'),
+                    '\\' => Some('\\'),
+                    '/' => Some('/'),
+                    'N' => Some('\u{85}'),
+                    '_' => Some('\u{a0}'),
+                    'L' => Some('\u{2028}'),
+                    'P' => Some('\u{2029}'),
+                    _ => None,
+                };
+                if let Some(c) = simple {
+                    out.push(c);
+                    self.forward(1);
+                } else if let Some(len) = match ch {
+                    'x' => Some(2),
+                    'u' => Some(4),
+                    'U' => Some(8),
+                    _ => None,
+                } {
+                    self.forward(1);
+                    for k in 0..len {
+                        if !self.peek(k).is_ascii_hexdigit() {
+                            return Err(self.err(
+                                Some(ctx),
+                                Some(start),
+                                format!(
+                                    "expected escape sequence of {len} hexdecimal numbers, but found {}",
+                                    repr(self.peek(k))
+                                ),
+                            ));
+                        }
+                    }
+                    let code = u32::from_str_radix(&self.prefix(len), 16).expect("hex");
+                    match char::from_u32(code) {
+                        Some(c) => out.push(c),
+                        None => {
+                            return Err(self.err(
+                                Some(ctx),
+                                Some(start),
+                                format!("invalid unicode code point #x{code:x} in escape sequence"),
+                            ));
+                        }
+                    }
+                    self.forward(len);
+                } else if is_breakz(ch) && ch != '\0' {
+                    self.scan_line_break();
+                    self.scan_flow_scalar_breaks(start, out)?;
+                } else {
+                    return Err(self.err(
+                        Some(ctx),
+                        Some(start),
+                        format!("found unknown escape character {}", repr(ch)),
+                    ));
+                }
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn scan_flow_scalar_spaces(&mut self, start: Mark, out: &mut String) -> Res<()> {
+        let mut len = 0;
+        while matches!(self.peek(len), ' ' | '\t') {
+            len += 1;
+        }
+        let whitespaces = self.prefix(len);
+        self.forward(len);
+        let ch = self.peek(0);
+        if ch == '\0' {
+            return Err(self.err(
+                Some("while scanning a quoted scalar"),
+                Some(start),
+                "found unexpected end of stream",
+            ));
+        } else if is_breakz(ch) {
+            let lb = self.scan_line_break();
+            let mut breaks = String::new();
+            self.scan_flow_scalar_breaks(start, &mut breaks)?;
+            if lb != "\n" {
+                out.push_str(&lb);
+            } else if breaks.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&breaks);
+        } else {
+            out.push_str(&whitespaces);
+        }
+        Ok(())
+    }
+
+    fn scan_flow_scalar_breaks(&mut self, start: Mark, out: &mut String) -> Res<()> {
+        loop {
+            if self.doc_marker_here() {
+                return Err(self.err(
+                    Some("while scanning a quoted scalar"),
+                    Some(start),
+                    "found unexpected document separator",
+                ));
+            }
+            while matches!(self.peek(0), ' ' | '\t') {
+                self.forward(1);
+            }
+            if is_breakz(self.peek(0)) && self.peek(0) != '\0' {
+                out.push_str(&self.scan_line_break());
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `---` or `...` followed by a blank, at the current position (any column).
+    fn doc_marker_here(&self) -> bool {
+        let c = self.peek(0);
+        (c == '-' || c == '.') && self.peek(1) == c && self.peek(2) == c && is_blankz(self.peek(3))
+    }
+
+    fn scan_plain(&mut self) -> Res<Token> {
+        let mut chunks = String::new();
+        let start = self.mark();
+        let mut end = start;
+        let indent = self.indent + 1;
+        let mut spaces = String::new();
+        loop {
+            if self.peek(0) == '#' {
+                break;
+            }
+            let mut len = 0;
+            loop {
+                let ch = self.peek(len);
+                let nx = self.peek(len + 1);
+                let flow = self.flow_level > 0;
+                if is_blankz(ch)
+                    || (ch == ':'
+                        && (is_blankz(nx) || (flow && matches!(nx, ',' | '[' | ']' | '{' | '}'))))
+                    || (flow && matches!(ch, ',' | '?' | '[' | ']' | '{' | '}'))
+                {
+                    break;
+                }
+                len += 1;
+            }
+            if len == 0 {
+                break;
+            }
+            self.allow_simple_key = false;
+            chunks.push_str(&spaces);
+            chunks.push_str(&self.prefix(len));
+            self.forward(len);
+            end = self.mark();
+            spaces = self.scan_plain_spaces();
+            if spaces.is_empty()
+                || self.peek(0) == '#'
+                || (self.flow_level == 0 && (self.column as i64) < indent)
+            {
+                break;
+            }
+        }
+        Ok(Token {
+            t: T::Scalar,
+            start,
+            end,
+            p: Payload::Scalar {
+                value: chunks,
+                plain: true,
+                style: ScalarStyle::Plain,
+            },
+        })
+    }
+
+    fn scan_plain_spaces(&mut self) -> String {
+        let mut chunks = String::new();
+        let mut len = 0;
+        while self.peek(len) == ' ' {
+            len += 1;
+        }
+        let whitespaces = self.prefix(len);
+        self.forward(len);
+        if is_breakz(self.peek(0)) && self.peek(0) != '\0' {
+            let lb = self.scan_line_break();
+            self.allow_simple_key = true;
+            if self.doc_marker_here() {
+                return String::new();
+            }
+            let mut breaks = String::new();
+            while matches!(
+                self.peek(0),
+                ' ' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            ) {
+                if self.peek(0) == ' ' {
+                    self.forward(1);
+                } else {
+                    breaks.push_str(&self.scan_line_break());
+                    if self.doc_marker_here() {
+                        return String::new();
+                    }
+                }
+            }
+            if lb != "\n" {
+                chunks.push_str(&lb);
+            } else if breaks.is_empty() {
+                chunks.push(' ');
+            }
+            chunks.push_str(&breaks);
+        } else if !whitespaces.is_empty() {
+            chunks.push_str(&whitespaces);
+        }
+        chunks
+    }
+}

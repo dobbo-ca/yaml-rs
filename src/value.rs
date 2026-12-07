@@ -1,0 +1,540 @@
+//! Value view: PyYAML `SafeConstructor` semantics over a [`Node`] tree.
+
+use crate::error::{Error, ErrorKind};
+use crate::node::*;
+use crate::resolve::timestamp_parts;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A constructed YAML value (what `yaml.safe_load` would hand back, with Python types mapped
+/// to the nearest Rust ones).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    /// An integer that does not fit `i64`, as its decimal text (sign included). Only plain
+    /// decimal literals can produce this.
+    BigInt(String),
+    Float(f64),
+    Str(String),
+    /// `!!binary`
+    Bytes(Vec<u8>),
+    Timestamp(Timestamp),
+    Seq(Vec<Value>),
+    /// Insertion-ordered, like a Python `dict`: a repeated key keeps its first position and takes
+    /// the last value; `1`, `1.0` and `true` are the same key.
+    Map(Vec<(Value, Value)>),
+    /// `!!set` (keys in order).
+    Set(Vec<Value>),
+}
+
+/// `datetime.date` (no `time`) or `datetime.datetime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Timestamp {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub time: Option<Time>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Time {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub microsecond: u32,
+    /// UTC offset in minutes; `None` is a naive datetime.
+    pub offset_minutes: Option<i32>,
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_seq(&self) -> Option<&[Value]> {
+        match self {
+            Value::Seq(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_map(&self) -> Option<&[(Value, Value)]> {
+        match self {
+            Value::Map(v) => Some(v),
+            _ => None,
+        }
+    }
+    /// Look up a string key in a map.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, v)| v)
+    }
+}
+
+impl Node {
+    /// Construct with PyYAML's `SafeLoader`: unknown tags are an error.
+    pub fn to_value(&self) -> Result<Value, Error> {
+        construct(self, false)
+    }
+
+    /// Construct like graphify's permissive loader: any unknown `!`-prefixed tag is built as
+    /// if the tag were absent (`!!python/...` and other `tag:` URIs still fail).
+    pub fn to_value_permissive(&self) -> Result<Value, Error> {
+        construct(self, true)
+    }
+
+    /// The pairs of a mapping node with `<<` merge keys expanded, as PyYAML's
+    /// `flatten_mapping` does (merged pairs first, `=` keys retagged as `str`). Duplicate keys
+    /// are kept; the caller (or [`Node::to_value`]) applies "last wins".
+    pub fn flatten_mapping(&self) -> Result<Pairs, Error> {
+        let NodeKind::Mapping { pairs, .. } = &self.kind else {
+            return Err(cerr(
+                None,
+                self,
+                format!("expected a mapping node, but found {}", self.kind_name()),
+            ));
+        };
+        let mut merge: Pairs = Vec::new();
+        let mut rest = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            if k.tag == TAG_MERGE {
+                match &v.kind {
+                    NodeKind::Mapping { .. } => merge.extend(v.flatten_mapping()?),
+                    NodeKind::Sequence { items, .. } => {
+                        let mut sub = Vec::new();
+                        for item in items {
+                            if !item.is_mapping() {
+                                return Err(cerr(
+                                    Some("while constructing a mapping"),
+                                    self,
+                                    format!(
+                                        "expected a mapping for merging, but found {}",
+                                        item.kind_name()
+                                    ),
+                                ));
+                            }
+                            sub.push(item.flatten_mapping()?);
+                        }
+                        sub.reverse();
+                        merge.extend(sub.into_iter().flatten());
+                    }
+                    NodeKind::Scalar { .. } => {
+                        return Err(cerr(
+                            Some("while constructing a mapping"),
+                            self,
+                            format!(
+                                "expected a mapping or list of mappings for merging, but found {}",
+                                v.kind_name()
+                            ),
+                        ));
+                    }
+                }
+            } else if k.tag == TAG_VALUE {
+                let mut nk = (**k).clone();
+                nk.tag = TAG_STR.into();
+                rest.push((Rc::new(nk), v.clone()));
+            } else {
+                rest.push((k.clone(), v.clone()));
+            }
+        }
+        merge.extend(rest);
+        Ok(merge)
+    }
+
+    fn kind_name(&self) -> &'static str {
+        match self.kind {
+            NodeKind::Scalar { .. } => "scalar",
+            NodeKind::Sequence { .. } => "sequence",
+            NodeKind::Mapping { .. } => "mapping",
+        }
+    }
+}
+
+fn cerr(ctx: Option<&str>, n: &Node, problem: impl Into<String>) -> Error {
+    Error::new(
+        ErrorKind::Constructor,
+        ctx,
+        Some(n.start),
+        problem,
+        Some(n.start),
+    )
+}
+
+fn scalar(n: &Node) -> Result<&str, Error> {
+    match &n.kind {
+        NodeKind::Scalar { value, .. } => Ok(value),
+        // PyYAML's `construct_scalar` reads a mapping through its `=` key.
+        NodeKind::Mapping { pairs, .. } => match pairs.iter().find(|(k, _)| k.tag == TAG_VALUE) {
+            Some((_, v)) => scalar(v),
+            None => Err(cerr(None, n, "expected a scalar node, but found mapping")),
+        },
+        _ => Err(cerr(
+            None,
+            n,
+            format!("expected a scalar node, but found {}", n.kind_name()),
+        )),
+    }
+}
+
+fn construct(n: &Node, permissive: bool) -> Result<Value, Error> {
+    match &*n.tag {
+        TAG_NULL => {
+            scalar(n)?;
+            Ok(Value::Null)
+        }
+        TAG_BOOL => construct_bool(n),
+        TAG_INT => construct_int(n),
+        TAG_FLOAT => construct_float(n),
+        TAG_BINARY => construct_binary(n),
+        TAG_TIMESTAMP => construct_timestamp(n),
+        TAG_STR => Ok(Value::Str(scalar(n)?.to_string())),
+        TAG_SEQ => match &n.kind {
+            NodeKind::Sequence { .. } => construct_seq(n, permissive),
+            _ => Err(cerr(
+                None,
+                n,
+                format!("expected a sequence node, but found {}", n.kind_name()),
+            )),
+        },
+        TAG_MAP => construct_map(n, permissive),
+        TAG_OMAP | TAG_PAIRS => construct_pairs(n, permissive),
+        TAG_SET => match construct_map(n, permissive)? {
+            Value::Map(m) => Ok(Value::Set(m.into_iter().map(|(k, _)| k).collect())),
+            _ => unreachable!(),
+        },
+        t if permissive && t.starts_with('!') => match &n.kind {
+            NodeKind::Scalar { value, .. } => Ok(Value::Str(value.clone())),
+            NodeKind::Sequence { .. } => construct_seq(n, permissive),
+            NodeKind::Mapping { .. } => construct_map(n, permissive),
+        },
+        t => Err(cerr(
+            None,
+            n,
+            format!("could not determine a constructor for the tag '{t}'"),
+        )),
+    }
+}
+
+fn construct_seq(n: &Node, permissive: bool) -> Result<Value, Error> {
+    let items = n.items().expect("sequence");
+    items
+        .iter()
+        .map(|i| construct(i, permissive))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Seq)
+}
+
+fn construct_bool(n: &Node) -> Result<Value, Error> {
+    match scalar(n)?.to_lowercase().as_str() {
+        "yes" | "true" | "on" => Ok(Value::Bool(true)),
+        "no" | "false" | "off" => Ok(Value::Bool(false)),
+        v => Err(cerr(None, n, format!("invalid boolean '{v}'"))),
+    }
+}
+
+fn construct_int(n: &Node) -> Result<Value, Error> {
+    let bad = || {
+        cerr(
+            None,
+            n,
+            format!("invalid integer '{}'", n.as_scalar().unwrap_or("")),
+        )
+    };
+    let raw = scalar(n)?.replace('_', "");
+    let (neg, v) = match raw.as_bytes().first() {
+        Some(b'-') => (true, &raw[1..]),
+        Some(b'+') => (false, &raw[1..]),
+        Some(_) => (false, &raw[..]),
+        None => return Err(bad()),
+    };
+    let sign = |x: i64| Value::Int(if neg { -x } else { x });
+    let radix = |digits: &str, r: u32| -> Result<Value, Error> {
+        if digits.is_empty() {
+            return Err(bad());
+        }
+        i64::from_str_radix(digits, r)
+            .map(sign)
+            .map_err(|_| cerr(None, n, format!("integer too large '{raw}'")))
+    };
+    if v == "0" {
+        Ok(Value::Int(0))
+    } else if let Some(d) = v.strip_prefix("0b") {
+        radix(d, 2)
+    } else if let Some(d) = v.strip_prefix("0x") {
+        radix(d, 16)
+    } else if v.starts_with('0') {
+        // Python's `int(v, 8)` also accepts an `0o` prefix.
+        radix(
+            v.strip_prefix("0o")
+                .or_else(|| v.strip_prefix("0O"))
+                .unwrap_or(v),
+            8,
+        )
+    } else if v.contains(':') {
+        let mut total: i64 = 0;
+        let mut base: i64 = 1;
+        for part in v.split(':').rev() {
+            let d: i64 = part.parse().map_err(|_| bad())?;
+            total = d
+                .checked_mul(base)
+                .and_then(|x| total.checked_add(x))
+                .ok_or_else(|| cerr(None, n, "integer too large"))?;
+            base = base.saturating_mul(60);
+        }
+        Ok(sign(total))
+    } else if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
+        Err(bad())
+    } else {
+        match v.parse::<i64>() {
+            Ok(x) => Ok(sign(x)),
+            Err(_) => Ok(Value::BigInt(format!("{}{v}", if neg { "-" } else { "" }))),
+        }
+    }
+}
+
+fn construct_float(n: &Node) -> Result<Value, Error> {
+    let bad = || {
+        cerr(
+            None,
+            n,
+            format!("invalid float '{}'", n.as_scalar().unwrap_or("")),
+        )
+    };
+    let raw = scalar(n)?.replace('_', "").to_lowercase();
+    let (neg, v) = match raw.as_bytes().first() {
+        Some(b'-') => (true, &raw[1..]),
+        Some(b'+') => (false, &raw[1..]),
+        Some(_) => (false, &raw[..]),
+        None => return Err(bad()),
+    };
+    let sign = |x: f64| Value::Float(if neg { -x } else { x });
+    if v == ".inf" {
+        Ok(sign(f64::INFINITY))
+    } else if v == ".nan" {
+        Ok(Value::Float(f64::NAN))
+    } else if v.contains(':') {
+        let mut total = 0.0;
+        let mut base = 1.0;
+        for part in v.split(':').rev() {
+            total += part.parse::<f64>().map_err(|_| bad())? * base;
+            base *= 60.0;
+        }
+        Ok(sign(total))
+    } else {
+        v.parse::<f64>().map(sign).map_err(|_| bad())
+    }
+}
+
+/// `binascii.a2b_base64` (non-strict), as `base64.decodebytes` uses it.
+fn construct_binary(n: &Node) -> Result<Value, Error> {
+    let text = scalar(n)?;
+    if !text.is_ascii() {
+        return Err(cerr(None, n, "failed to convert base64 data into ascii"));
+    }
+    let mut out = Vec::new();
+    let (mut quad, mut pads, mut left) = (0, 0, 0u8);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                if quad >= 2 {
+                    pads += 1;
+                    if quad + pads >= 4 {
+                        return Ok(Value::Bytes(out));
+                    }
+                }
+                continue;
+            }
+            _ => continue, // whitespace and other non-alphabet bytes are skipped
+        };
+        pads = 0;
+        match quad {
+            0 => left = v,
+            1 => {
+                out.push(left << 2 | v >> 4);
+                left = v & 0x0f;
+            }
+            2 => {
+                out.push(left << 4 | v >> 2);
+                left = v & 0x03;
+            }
+            _ => out.push(left << 6 | v),
+        }
+        quad = (quad + 1) % 4;
+    }
+    if quad != 0 {
+        return Err(cerr(
+            None,
+            n,
+            "failed to decode base64 data: incorrect padding",
+        ));
+    }
+    Ok(Value::Bytes(out))
+}
+
+fn construct_timestamp(n: &Node) -> Result<Value, Error> {
+    let bad = |what: &str| cerr(None, n, format!("invalid timestamp: {what}"));
+    let t = timestamp_parts(scalar(n)?).ok_or_else(|| bad("bad format"))?;
+    let leap = |y: u32| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let dim = match t.month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap(t.year) => 29,
+        2 => 28,
+        _ => return Err(bad("month must be in 1..12")),
+    };
+    if t.year == 0 {
+        return Err(bad("year 0 is out of range"));
+    }
+    if t.day == 0 || t.day > dim {
+        return Err(bad("day is out of range for month"));
+    }
+    let time = if t.has_time {
+        if t.hour > 23 || t.minute > 59 || t.second > 59 {
+            return Err(bad("time out of range"));
+        }
+        if t.offset.is_some_and(|o| o.abs() >= 24 * 60) {
+            return Err(bad("offset must be strictly between -24h and 24h"));
+        }
+        Some(Time {
+            hour: t.hour as u8,
+            minute: t.minute as u8,
+            second: t.second as u8,
+            microsecond: t.micro,
+            offset_minutes: t.offset,
+        })
+    } else {
+        None
+    };
+    Ok(Value::Timestamp(Timestamp {
+        year: t.year as i32,
+        month: t.month as u8,
+        day: t.day as u8,
+        time,
+    }))
+}
+
+fn construct_pairs(n: &Node, permissive: bool) -> Result<Value, Error> {
+    let what = if n.tag == TAG_OMAP {
+        "ordered map"
+    } else {
+        "pairs"
+    };
+    let ctx = format!(
+        "while constructing {}",
+        if what == "pairs" {
+            "pairs"
+        } else {
+            "an ordered map"
+        }
+    );
+    let Some(items) = n.items() else {
+        return Err(cerr(
+            Some(&ctx),
+            n,
+            format!("expected a sequence, but found {}", n.kind_name()),
+        ));
+    };
+    let mut out = Vec::new();
+    for sub in items {
+        let Some(pairs) = sub.pairs() else {
+            return Err(cerr(
+                Some(&ctx),
+                sub,
+                format!(
+                    "expected a mapping of length 1, but found {}",
+                    sub.kind_name()
+                ),
+            ));
+        };
+        if pairs.len() != 1 {
+            return Err(cerr(
+                Some(&ctx),
+                sub,
+                format!(
+                    "expected a single mapping item, but found {} items",
+                    pairs.len()
+                ),
+            ));
+        }
+        out.push(Value::Seq(vec![
+            construct(&pairs[0].0, permissive)?,
+            construct(&pairs[0].1, permissive)?,
+        ]));
+    }
+    Ok(Value::Seq(out))
+}
+
+/// Hashable identity of a dict key, following Python equality (`1 == 1.0 == True`).
+#[derive(Hash, PartialEq, Eq)]
+enum Key {
+    Null,
+    Int(i64),
+    Big(String),
+    Float(u64),
+    /// PyYAML hands out one shared NaN object for `.nan`, so every NaN key is the same key.
+    Nan,
+    Str(String),
+    Bytes(Vec<u8>),
+    Ts(Timestamp),
+}
+
+/// `None` for an unhashable key (a collection).
+fn key_of(v: &Value) -> Option<Key> {
+    Some(match v {
+        Value::Null => Key::Null,
+        Value::Bool(b) => Key::Int(*b as i64),
+        Value::Int(i) => Key::Int(*i),
+        Value::BigInt(s) => Key::Big(s.clone()),
+        Value::Float(f) if f.is_nan() => Key::Nan,
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e18 => Key::Int(*f as i64),
+        Value::Float(f) => Key::Float(f.to_bits()),
+        Value::Str(s) => Key::Str(s.clone()),
+        Value::Bytes(b) => Key::Bytes(b.clone()),
+        Value::Timestamp(t) => Key::Ts(*t),
+        Value::Seq(_) | Value::Map(_) | Value::Set(_) => return None,
+    })
+}
+
+fn construct_map(n: &Node, permissive: bool) -> Result<Value, Error> {
+    if !n.is_mapping() {
+        return Err(cerr(
+            None,
+            n,
+            format!("expected a mapping node, but found {}", n.kind_name()),
+        ));
+    }
+    let mut out: Vec<(Value, Value)> = Vec::new();
+    let mut seen: HashMap<Key, usize> = HashMap::new();
+    for (k, v) in n.flatten_mapping()? {
+        let key = construct(&k, permissive)?;
+        let Some(id) = key_of(&key) else {
+            return Err(cerr(
+                Some("while constructing a mapping"),
+                n,
+                "found unhashable key",
+            ));
+        };
+        let value = construct(&v, permissive)?;
+        match seen.get(&id) {
+            Some(&pos) => out[pos].1 = value,
+            None => {
+                seen.insert(id, out.len());
+                out.push((key, value));
+            }
+        }
+    }
+    Ok(Value::Map(out))
+}
