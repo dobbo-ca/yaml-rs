@@ -9,8 +9,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Deeper nesting is an error (PyYAML hits Python's recursion limit around here).
-const MAX_DEPTH: usize = 128;
+/// Deeper nesting is an error: PyYAML 6.0.3 on CPython 3.15 (recursion limit 1000) accepts
+/// 489..493 levels depending on the construct. Measured stack-safe in a 2 MiB thread.
+const MAX_DEPTH: usize = 491;
 
 struct Anchor {
     start: Mark,
@@ -188,28 +189,34 @@ impl Composer {
             return Err(cerr(None, None, "nesting too deep", m));
         }
         if self.peek_t()? == T::Alias {
-            let tok = self.sc.get_token()?;
-            let Payload::Text(name) = tok.p else {
-                unreachable!()
-            };
-            return match self.anchors.get(&name) {
-                None => Err(cerr(
-                    None,
-                    None,
-                    format!("found undefined alias '{name}'"),
-                    tok.start,
-                )),
-                Some(Anchor { node: None, .. }) => Err(cerr(
-                    None,
-                    None,
-                    format!("found recursive alias '{name}' (not supported)"),
-                    tok.start,
-                )),
-                Some(Anchor { node: Some(n), .. }) => Ok(n.clone()),
-            };
+            return self.alias_node();
         }
         let p = self.props()?;
         self.compose_content(p, block, indentless, depth)
+    }
+
+    /// Not inlined (like `scalar_node`): keeps cold code out of the recursive frames.
+    #[inline(never)]
+    fn alias_node(&mut self) -> Res<Rc<Node>> {
+        let tok = self.sc.get_token()?;
+        let Payload::Text(name) = tok.p else {
+            unreachable!()
+        };
+        match self.anchors.get(&name) {
+            None => Err(cerr(
+                None,
+                None,
+                format!("found undefined alias '{name}'"),
+                tok.start,
+            )),
+            Some(Anchor { node: None, .. }) => Err(cerr(
+                None,
+                None,
+                format!("found recursive alias '{name}' (not supported)"),
+                tok.start,
+            )),
+            Some(Anchor { node: Some(n), .. }) => Ok(n.clone()),
+        }
     }
 
     /// The optional anchor and tag in front of a node.
@@ -294,31 +301,7 @@ impl Composer {
             return self.seq(p, items, false, end);
         }
         match t {
-            T::Scalar => {
-                self.declare(&p.anchor, p.start)?;
-                let tok = self.sc.get_token()?;
-                let Payload::Scalar {
-                    value,
-                    plain,
-                    style,
-                } = tok.p
-                else {
-                    unreachable!()
-                };
-                let implicit = (plain && p.tag.is_none()) || p.bang;
-                let tag = match &p.tag {
-                    Some(t) => Cow::Owned(t.clone()),
-                    None if implicit => Cow::Borrowed(resolve_plain(&value)),
-                    None => Cow::Borrowed(TAG_STR),
-                };
-                let node = Node {
-                    tag,
-                    kind: NodeKind::Scalar { value, style },
-                    start: p.start,
-                    end: tok.end,
-                };
-                self.finish(p.anchor, node)
-            }
+            T::Scalar => self.scalar_node(p),
             T::FlowSeqStart => {
                 self.declare(&p.anchor, p.start)?;
                 let (items, end) = self.flow_sequence(depth)?;
@@ -339,38 +322,92 @@ impl Composer {
                 let (pairs, end) = self.block_mapping(depth)?;
                 self.map(p, pairs, false, end)
             }
-            _ if p.had_props => {
-                // properties with no content: an empty scalar
-                self.declare(&p.anchor, p.start)?;
-                let tag = match &p.tag {
-                    Some(t) => Cow::Owned(t.clone()),
-                    None => Cow::Borrowed(resolve_plain("")),
-                };
-                let node = Node {
-                    tag,
-                    kind: NodeKind::Scalar {
-                        value: String::new(),
-                        style: ScalarStyle::Plain,
-                    },
-                    start: p.start,
-                    end: p.end,
-                };
-                self.finish(p.anchor, node)
-            }
-            _ => {
-                let tok = self.sc.peek_token()?;
-                Err(perr(
-                    Some(if block {
-                        "while parsing a block node"
-                    } else {
-                        "while parsing a flow node"
-                    }),
-                    Some(p.start),
-                    format!("expected the node content, but found {}", repr_id(tok.t)),
-                    tok.start,
-                ))
-            }
+            _ if p.had_props => self.empty_node(p),
+            _ => Err(self.content_expected(&p, block)),
         }
+    }
+
+    #[inline(never)]
+    fn empty_node(&mut self, p: Props) -> Res<Rc<Node>> {
+        // properties with no content: an empty scalar
+        self.declare(&p.anchor, p.start)?;
+        let tag = match &p.tag {
+            Some(t) => Cow::Owned(t.clone()),
+            None => Cow::Borrowed(resolve_plain("")),
+        };
+        let node = Node {
+            tag,
+            kind: NodeKind::Scalar {
+                value: String::new(),
+                style: ScalarStyle::Plain,
+            },
+            start: p.start,
+            end: p.end,
+        };
+        self.finish(p.anchor, node)
+    }
+
+    /// Not inlined: keeps the scalar temporaries out of the recursive frames.
+    #[inline(never)]
+    fn scalar_node(&mut self, p: Props) -> Res<Rc<Node>> {
+        self.declare(&p.anchor, p.start)?;
+        let tok = self.sc.get_token()?;
+        let Payload::Scalar {
+            value,
+            plain,
+            style,
+        } = tok.p
+        else {
+            unreachable!()
+        };
+        let implicit = (plain && p.tag.is_none()) || p.bang;
+        let tag = match &p.tag {
+            Some(t) => Cow::Owned(t.clone()),
+            None if implicit => Cow::Borrowed(resolve_plain(&value)),
+            None => Cow::Borrowed(TAG_STR),
+        };
+        let node = Node {
+            tag,
+            kind: NodeKind::Scalar { value, style },
+            start: p.start,
+            end: tok.end,
+        };
+        self.finish(p.anchor, node)
+    }
+
+    /// Not inlined, like `scalar_node`.
+    #[inline(never)]
+    fn single_pair(&mut self, start: Mark, key: Rc<Node>, value: Rc<Node>) -> Res<Rc<Node>> {
+        let end = self.peek_start()?;
+        let pair = Rc::new(Node {
+            tag: Cow::Borrowed(TAG_MAP),
+            kind: NodeKind::Mapping {
+                pairs: vec![(key, value)],
+                flow: true,
+            },
+            start,
+            end,
+        });
+        self.register(&pair)?;
+        Ok(pair)
+    }
+
+    #[inline(never)]
+    fn content_expected(&mut self, p: &Props, block: bool) -> Box<Error> {
+        let tok = match self.sc.peek_token() {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        perr(
+            Some(if block {
+                "while parsing a block node"
+            } else {
+                "while parsing a flow node"
+            }),
+            Some(p.start),
+            format!("expected the node content, but found {}", repr_id(tok.t)),
+            tok.start,
+        )
     }
 
     fn seq(&mut self, p: Props, items: Vec<Rc<Node>>, flow: bool, end: Mark) -> Res<Rc<Node>> {
@@ -566,18 +603,7 @@ impl Composer {
                         let m = self.peek_start()?;
                         empty_scalar(m)
                     };
-                    let end = self.peek_start()?;
-                    let pair = Rc::new(Node {
-                        tag: Cow::Borrowed(TAG_MAP),
-                        kind: NodeKind::Mapping {
-                            pairs: vec![(key, value)],
-                            flow: true,
-                        },
-                        start: ks,
-                        end,
-                    });
-                    self.register(&pair)?;
-                    items.push(pair);
+                    items.push(self.single_pair(ks, key, value)?);
                     continue;
                 } else if self.peek_t()? != T::FlowSeqEnd {
                     items.push(self.compose_node(false, false, depth + 1)?);

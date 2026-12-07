@@ -103,7 +103,10 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * `SafeConstructor` types for explicit tags: `!!str !!int !!float !!bool !!null !!timestamp
   !!binary !!seq !!map !!set !!omap !!pairs`.
 * Node marks (`index`, `line`, `column` for both ends of every node) identical to PyYAML.
-* A nesting limit of 128 (PyYAML's is Python's recursion limit); deeper input is an error.
+* A nesting limit of 491 levels, matching PyYAML 6.0.3 on CPython 3.15 (its recursion limit of
+  1000 allows 489 to 492 depending on the construct); deeper input is an error. Parsing recurses,
+  so at the limit it needs about 1 MiB of stack in a release build and up to about 6 MiB in a
+  debug build (more than a 2 MiB thread).
 
 ## Not supported / known differences
 
@@ -119,9 +122,10 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * Aliased nodes are shared in the node tree but copied when constructing a `Value` (PyYAML
   shares the Python object). To stop "billion laughs" documents, construction fails with
   "alias expansion too large" past 32x the number of distinct nodes (+1024); the nesting limit
-  of 128 also counts through aliases.
+  also counts through aliases. `flatten_mapping` (merge keys) is bounded the same way ("merge
+  expansion too large").
 * Malformed explicit-tag scalars where Python's `int()`/`base64` are lenient in odd ways
-  (`!!int " 12"`, `!!binary` with data after the padding) may differ.
+  (`!!binary` with data after the padding) may differ.
 * Input is `&str` (valid UTF-8); decoding bytes (graphify decodes with `errors="ignore"`) is the
   caller's job. Marks count `char`s, like Python string indexes.
 * Not tuned for speed yet: the scanner works on a `Vec<char>` and allocates per token.

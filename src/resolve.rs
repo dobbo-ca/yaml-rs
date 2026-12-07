@@ -4,6 +4,11 @@ use crate::node::*;
 
 /// The tag PyYAML's `Resolver.resolve` gives a plain scalar with this text.
 pub(crate) fn resolve_plain(v: &str) -> &'static str {
+    // Python's `$` also matches before one trailing newline (`! |` scalars end in one).
+    let v = match v.strip_suffix('\n') {
+        Some(s) if !s.is_empty() => s,
+        _ => v,
+    };
     let b = v.as_bytes();
     let Some(&first) = b.first() else {
         return TAG_NULL;

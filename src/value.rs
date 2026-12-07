@@ -95,6 +95,13 @@ impl Node {
     /// `flatten_mapping` does (merged pairs first, `=` keys retagged as `str`). Duplicate keys
     /// are kept; the caller (or [`Node::to_value`]) applies "last wins".
     pub fn flatten_mapping(&self) -> Result<Pairs, Error> {
+        // Merging an alias repeatedly is exponential in the chain length; bound the work like
+        // construction does (the output is bounded by it too).
+        let mut left = distinct_nodes(self) * EXPANSION + 1024;
+        self.flatten(&mut left)
+    }
+
+    fn flatten(&self, left: &mut usize) -> Result<Pairs, Error> {
         let NodeKind::Mapping { pairs, .. } = &self.kind else {
             return Err(cerr(
                 None,
@@ -102,12 +109,15 @@ impl Node {
                 format!("expected a mapping node, but found {}", self.kind_name()),
             ));
         };
+        *left = left
+            .checked_sub(pairs.len() + 1)
+            .ok_or_else(|| cerr(None, self, "merge expansion too large"))?;
         let mut merge: Pairs = Vec::new();
         let mut rest = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
             if k.tag == TAG_MERGE {
                 match &v.kind {
-                    NodeKind::Mapping { .. } => merge.extend(v.flatten_mapping()?),
+                    NodeKind::Mapping { .. } => merge.extend(v.flatten(left)?),
                     NodeKind::Sequence { items, .. } => {
                         let mut sub = Vec::new();
                         for item in items {
@@ -121,7 +131,7 @@ impl Node {
                                     ),
                                 ));
                             }
-                            sub.push(item.flatten_mapping()?);
+                            sub.push(item.flatten(left)?);
                         }
                         sub.reverse();
                         merge.extend(sub.into_iter().flatten());
@@ -195,26 +205,31 @@ const EXPANSION: usize = 32;
 
 impl Cx {
     fn new(root: &Node, permissive: bool) -> Cx {
-        fn walk(n: &Node, seen: &mut HashSet<*const Node>) {
-            if !seen.insert(n) {
-                return;
-            }
-            match &n.kind {
-                NodeKind::Scalar { .. } => {}
-                NodeKind::Sequence { items, .. } => items.iter().for_each(|i| walk(i, seen)),
-                NodeKind::Mapping { pairs, .. } => pairs.iter().for_each(|(k, v)| {
-                    walk(k, seen);
-                    walk(v, seen);
-                }),
-            }
-        }
-        let mut seen = HashSet::new();
-        walk(root, &mut seen);
         Cx {
             permissive,
-            left: seen.len() * EXPANSION + 1024,
+            left: distinct_nodes(root) * EXPANSION + 1024,
         }
     }
+}
+
+/// Number of distinct nodes (by identity) reachable from `root`.
+fn distinct_nodes(root: &Node) -> usize {
+    fn walk(n: &Node, seen: &mut HashSet<*const Node>) {
+        if !seen.insert(n) {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Scalar { .. } => {}
+            NodeKind::Sequence { items, .. } => items.iter().for_each(|i| walk(i, seen)),
+            NodeKind::Mapping { pairs, .. } => pairs.iter().for_each(|(k, v)| {
+                walk(k, seen);
+                walk(v, seen);
+            }),
+        }
+    }
+    let mut seen = HashSet::new();
+    walk(root, &mut seen);
+    seen.len()
 }
 
 fn construct(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
@@ -285,14 +300,14 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
             format!("invalid integer '{}'", n.as_scalar().unwrap_or("")),
         )
     };
-    let raw = scalar(n)?.replace('_', "");
+    // Python's `int()` ignores surrounding whitespace (`! |` scalars end in a newline).
+    let raw = scalar(n)?.trim().replace('_', "");
     let (neg, v) = match raw.as_bytes().first() {
         Some(b'-') => (true, &raw[1..]),
         Some(b'+') => (false, &raw[1..]),
         Some(_) => (false, &raw[..]),
         None => return Err(bad()),
     };
-    let sign = |x: i64| Value::Int(if neg { -x } else { x });
     // Any integer text: `Int` when it fits `i64` (including `i64::MIN`), else `BigInt`.
     let dec = |neg: bool, digits: &str| {
         let text = format!("{}{digits}", if neg { "-" } else { "" });
@@ -329,17 +344,39 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
             8,
         )
     } else if v.contains(':') {
-        let mut total: i64 = 0;
-        let mut base: i64 = 1;
-        for part in v.split(':').rev() {
-            let d: i64 = part.parse().map_err(|_| bad())?;
-            total = d
-                .checked_mul(base)
-                .and_then(|x| total.checked_add(x))
-                .ok_or_else(|| cerr(None, n, "integer too large"))?;
-            base = base.saturating_mul(60);
+        let mut parts = v.split(':');
+        let first = parts.next().unwrap_or("");
+        if first.is_empty() || !first.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
         }
-        Ok(sign(total))
+        // Horner over base-1e9 limbs (little endian), so any length is exact like Python's int.
+        let mut limbs: Vec<u64> = Vec::new();
+        for c in first.as_bytes().rchunks(9) {
+            limbs.push(std::str::from_utf8(c).unwrap().parse().unwrap());
+        }
+        for part in parts {
+            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(bad());
+            }
+            let mut carry: u64 = part.parse().map_err(|_| bad())?;
+            for l in limbs.iter_mut() {
+                let x = *l * 60 + carry;
+                *l = x % 1_000_000_000;
+                carry = x / 1_000_000_000;
+            }
+            while carry > 0 {
+                limbs.push(carry % 1_000_000_000);
+                carry /= 1_000_000_000;
+            }
+        }
+        while limbs.len() > 1 && limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        let mut text = limbs.last().unwrap().to_string();
+        for l in limbs.iter().rev().skip(1) {
+            text.push_str(&format!("{l:09}"));
+        }
+        Ok(dec(neg, &text))
     } else if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
         Err(bad())
     } else {
@@ -376,7 +413,7 @@ fn construct_float(n: &Node) -> Result<Value, Error> {
             format!("invalid float '{}'", n.as_scalar().unwrap_or("")),
         )
     };
-    let raw = scalar(n)?.replace('_', "").to_lowercase();
+    let raw = scalar(n)?.trim().replace('_', "").to_lowercase();
     let (neg, v) = match raw.as_bytes().first() {
         Some(b'-') => (true, &raw[1..]),
         Some(b'+') => (false, &raw[1..]),
@@ -557,6 +594,8 @@ enum Key {
     Str(String),
     Bytes(Vec<u8>),
     Ts(Timestamp),
+    /// An aware datetime as microseconds since the epoch: Python compares it by UTC instant.
+    Utc(i128),
 }
 
 /// `None` for an unhashable key (a collection).
@@ -571,6 +610,31 @@ fn key_of(v: &Value) -> Option<Key> {
         Value::Float(f) => Key::Float(f.to_bits()),
         Value::Str(s) => Key::Str(s.clone()),
         Value::Bytes(b) => Key::Bytes(b.clone()),
+        Value::Timestamp(Timestamp {
+            year,
+            month,
+            day,
+            time:
+                Some(Time {
+                    hour,
+                    minute,
+                    second,
+                    microsecond,
+                    offset_minutes: Some(off),
+                }),
+        }) => {
+            let (y, m) = (*year as i64 - (*month <= 2) as i64, *month as i64);
+            let era = y.div_euclid(400);
+            let yoe = y - era * 400;
+            let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + *day as i64 - 1;
+            let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            let secs = days as i128 * 86400
+                + *hour as i128 * 3600
+                + *minute as i128 * 60
+                + *second as i128
+                - *off as i128 * 60;
+            Key::Utc(secs * 1_000_000 + *microsecond as i128)
+        }
         Value::Timestamp(t) => Key::Ts(*t),
         Value::Seq(_) | Value::Map(_) | Value::Set(_) => return None,
     })

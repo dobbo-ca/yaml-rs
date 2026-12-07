@@ -243,15 +243,22 @@ fn unsupported_or_deliberate_differences() {
     // recursive aliases are an error (PyYAML builds a cyclic structure)
     let e = compose("&a [*a]\n").unwrap_err();
     assert!(e.problem.contains("recursive"), "{e}");
-    // nesting limit
-    let deep = format!("{}x{}", "[".repeat(1000), "]".repeat(1000));
-    assert!(compose(&deep).is_err());
-    let blocks: String = (0..1000)
-        .map(|i| format!("{}- \n", " ".repeat(i)))
-        .collect();
-    assert!(compose(&blocks).is_err());
-    let ok = format!("{}x{}", "[".repeat(100), "]".repeat(100));
-    assert!(load(&ok).is_ok());
+    // nesting limit (deep inputs need more than a 2 MiB test thread's stack in debug builds)
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let deep = format!("{}x{}", "[".repeat(1000), "]".repeat(1000));
+            assert!(compose(&deep).is_err());
+            let blocks: String = (0..1000)
+                .map(|i| format!("{}- \n", " ".repeat(i)))
+                .collect();
+            assert!(compose(&blocks).is_err());
+            let ok = format!("{}x{}", "[".repeat(100), "]".repeat(100));
+            assert!(load(&ok).is_ok());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -370,4 +377,110 @@ fn radix_ints_beyond_i64() {
         Value::BigInt("18446744073709551615".into())
     );
     assert_eq!(v("0x1F"), Value::Int(31));
+}
+
+#[test]
+fn merge_chain_flatten_is_bounded() {
+    // Each level merges the previous anchor twice: 2^40 pairs if expanded naively.
+    let mut doc = String::from("a0: &a0 {x: 1}\n");
+    for i in 1..40 {
+        doc += &format!("a{i}: &a{i} {{<<: [*a{}, *a{}]}}\n", i - 1, i - 1);
+    }
+    doc += "z: {<<: *a39}\n";
+    let r = root(&doc);
+    assert!(r.flatten_mapping().is_ok());
+    let z = &r.pairs().unwrap().last().unwrap().1;
+    assert!(z.flatten_mapping().is_err());
+    assert!(load(&doc).is_err());
+}
+
+#[test]
+fn sexagesimal_int_beyond_i64() {
+    let v = |t: &str| {
+        load(&format!("v: {t}\n"))
+            .unwrap()
+            .get("v")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        v("1:00:00:00:00:00:00:00:00:00:00:00"),
+        Value::BigInt("36279705600000000000".into())
+    );
+    assert_eq!(
+        v("-1:00:00:00:00:00:00:00:00:00:00:00"),
+        Value::BigInt("-36279705600000000000".into())
+    );
+    assert_eq!(v("1:30"), Value::Int(90));
+    assert_eq!(v("1:30:45"), Value::Int(5445));
+    assert_eq!(v("1_0:30"), Value::Int(630));
+    assert_eq!(
+        v("123456789012345678901234:59:59"),
+        Value::BigInt("444444440444444444044445999".into())
+    );
+    assert_eq!(v("!!int \" 12\""), Value::Int(12));
+    assert_eq!(v("1:0:0"), Value::Int(3600));
+    assert_eq!(
+        v("123456789012345678901234:30"),
+        Value::BigInt("7407407340740740734074070".into())
+    );
+}
+
+#[test]
+fn nesting_limit_matches_pyyaml() {
+    // PyYAML 6.0.3 / CPython 3.15 (recursion limit 1000) accepts 489..492 levels depending on
+    // the construct, and fails from ~495. Debug builds need ~6 MiB of stack at the limit
+    // (release ~1 MiB), more than a 2 MiB test thread, hence the explicit thread.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let flow = |n: usize| format!("{}x{}", "[".repeat(n), "]".repeat(n));
+            assert!(load(&flow(450)).is_ok());
+            assert!(compose(&flow(450)).is_ok());
+            assert!(load(&flow(489)).is_ok());
+            assert!(load(&flow(600)).is_err());
+            let block = |n: usize| -> String {
+                (0..n)
+                    .map(|i| format!("{}a:\n", " ".repeat(i)))
+                    .collect::<String>()
+                    + &" ".repeat(n)
+                    + "a: 1\n"
+            };
+            assert!(load(&block(450)).is_ok());
+            assert!(load(&block(489)).is_ok());
+            assert!(load(&block(600)).is_err());
+            let seq = |n: usize| "- ".repeat(n) + "1\n";
+            assert!(load(&seq(450)).is_ok());
+            assert!(load(&seq(489)).is_ok());
+            assert!(load(&seq(600)).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn bang_tag_resolves_with_trailing_newline() {
+    let tag = |t: &str| root(t).items().unwrap()[0].tag.to_string();
+    assert_eq!(tag("- ! |\n  123\n"), "tag:yaml.org,2002:int");
+    assert_eq!(tag("- ! >\n  1.5\n"), "tag:yaml.org,2002:float");
+    assert_eq!(tag("- ! |\n  2001-12-14\n"), "tag:yaml.org,2002:timestamp");
+    assert_eq!(tag("- ! |+\n  123\n\n\n"), "tag:yaml.org,2002:str");
+    assert_eq!(tag("- ! |\n  abc\n"), "tag:yaml.org,2002:str");
+    assert_eq!(
+        load("- ! |\n  123\n").unwrap(),
+        Value::Seq(vec![Value::Int(123)])
+    );
+    assert_eq!(load("!!int |\n  12\n").unwrap(), Value::Int(12));
+    assert_eq!(load("!!float |\n  1.5\n").unwrap(), Value::Float(1.5));
+}
+
+#[test]
+fn timestamp_keys_compare_by_utc_instant() {
+    let m = load("2001-12-14t21:59:43-05:00: a\n2001-12-15t02:59:43Z: b\n").unwrap();
+    assert_eq!(m.as_map().unwrap().len(), 1);
+    assert_eq!(m.as_map().unwrap()[0].1, Value::Str("b".into()));
+    // naive and aware stay distinct, as do dates
+    let m = load("2001-12-15t02:59:43: a\n2001-12-15t02:59:43Z: b\n2001-12-15: c\n").unwrap();
+    assert_eq!(m.as_map().unwrap().len(), 3);
 }
