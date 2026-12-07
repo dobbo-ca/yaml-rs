@@ -1,7 +1,7 @@
 //! Throughput bench: `cargo run --release --example bench [-- DIR] [--hash]`.
 //! Generates a synthetic corpus (k8s, compose, GitHub Actions, OpenAPI, flat config) plus any
 //! `.yaml`/`.yml` files under DIR (default: none), and reports compose/load MB/s and allocations.
-//! `--hash` prints an output fingerprint per corpus entry so before/after runs can be diffed.
+//! `--only=SUBSTR` filters entries. `--hash` prints an output fingerprint per corpus entry so before/after runs can be diffed.
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -177,7 +177,11 @@ fn main() {
         corpus.push((format!("disk-{n}files"), disk));
     }
     println!("{:<22}{:>10}{:>14}{:>12}{:>14}{:>12}", "corpus", "bytes", "compose MB/s", "allocs", "load MB/s", "allocs");
+    let only = args.iter().find_map(|a| a.strip_prefix("--only="));
     for (name, text) in &corpus {
+        if only.is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
         if hash {
             let mut h = DefaultHasher::new();
             support::canon_all(text).hash(&mut h);

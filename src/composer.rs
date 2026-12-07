@@ -7,12 +7,30 @@ use crate::resolve::resolve_plain;
 use crate::scanner::{Payload, Scanner, T, Token};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 /// Deeper nesting is an error. At this limit the crate accepts 489..490 levels depending on the
 /// construct, never more than PyYAML 6.0.3 on CPython 3.15 does at the top of the stack
 /// (490..493). Parsing recurses: ~1 MiB of stack at the limit in release, ~6 MiB in debug.
 const MAX_DEPTH: usize = 491;
+
+/// Hashes a node address with one multiply (SipHash is wasted on pointer keys).
+#[derive(Default)]
+struct PtrHasher(u64);
+impl Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64 >> 4).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
 
 struct Anchor {
     start: Mark,
@@ -25,7 +43,7 @@ pub(crate) struct Composer {
     handles: HashMap<String, String>,
     anchors: HashMap<String, Anchor>,
     /// Subtree height of each collection (aliases included), keyed by node address.
-    heights: HashMap<*const Node, usize>,
+    heights: HashMap<*const Node, usize, BuildHasherDefault<PtrHasher>>,
 }
 
 fn perr(ctx: Option<&str>, cm: Option<Mark>, problem: impl Into<String>, at: Mark) -> Box<Error> {
@@ -74,7 +92,7 @@ impl Composer {
             sc,
             handles: HashMap::new(),
             anchors: HashMap::new(),
-            heights: HashMap::new(),
+            heights: HashMap::default(),
         })
     }
 
@@ -471,9 +489,13 @@ impl Composer {
     /// Record a collection's height; aliases make the node graph deeper than the nesting
     /// `compose_node` sees, so cap the real height (construct and Drop recurse on it).
     fn register(&mut self, rc: &Rc<Node>) -> Res<()> {
-        let h = |n: &Rc<Node>| self.heights.get(&Rc::as_ptr(n)).copied().unwrap_or(0);
+        // Scalars and empty collections have height 1 and are not stored (the default below).
+        let h = |n: &Rc<Node>| match n.kind {
+            NodeKind::Scalar { .. } => 1,
+            _ => self.heights.get(&Rc::as_ptr(n)).copied().unwrap_or(1),
+        };
         let max = match &rc.kind {
-            NodeKind::Scalar { .. } => 0,
+            NodeKind::Scalar { .. } => return Ok(()),
             NodeKind::Sequence { items, .. } => items.iter().map(h).max().unwrap_or(0),
             NodeKind::Mapping { pairs, .. } => {
                 pairs.iter().map(|(k, v)| h(k).max(h(v))).max().unwrap_or(0)
@@ -482,7 +504,9 @@ impl Composer {
         if max + 1 > MAX_DEPTH {
             return Err(cerr(None, None, "nesting too deep", rc.start));
         }
-        self.heights.insert(Rc::as_ptr(rc), max + 1);
+        if max > 0 {
+            self.heights.insert(Rc::as_ptr(rc), max + 1);
+        }
         Ok(())
     }
 
