@@ -1,6 +1,7 @@
 //! Tokenizer: a port of PyYAML's `Reader` + `Scanner` (YAML 1.1).
 
 use crate::error::{Error, ErrorKind, Mark, Res, repr};
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,8 +103,13 @@ struct SimpleKey {
 }
 
 pub(crate) struct Scanner {
-    chars: Vec<char>,
+    text: String,
+    /// Whole input is ASCII: byte offsets equal char offsets and the hot loops scan bytes.
+    ascii: bool,
+    /// Byte offset of the cursor into `text`.
     pointer: usize,
+    /// Non-ASCII `peek` memo: `(pointer, k, byte offset of char k from pointer)`.
+    peek_memo: Cell<(usize, usize, usize)>,
     index: usize,
     line: usize,
     column: usize,
@@ -130,11 +136,14 @@ fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
-fn reader_error(chars: &[char], at: usize, c: char) -> Box<Error> {
+fn reader_error(text: &str, at: usize, c: char) -> Box<Error> {
     let (mut line, mut column) = (0, 0);
-    for (i, &ch) in chars[..at].iter().enumerate() {
+    let mut it = text.chars().take(at).peekable();
+    let mut next = text.chars().skip(1);
+    while let Some(ch) = it.next() {
+        let after = next.next();
         if matches!(ch, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
-            || (ch == '\r' && chars.get(i + 1) != Some(&'\n'))
+            || (ch == '\r' && after != Some('\n'))
         {
             line += 1;
             column = 0;
@@ -158,11 +167,15 @@ fn reader_error(chars: &[char], at: usize, c: char) -> Box<Error> {
     ))
 }
 
-fn check_printable(chars: &[char]) -> Res<()> {
-    for (i, &c) in chars.iter().enumerate() {
+fn check_printable(text: &str, ascii: bool) -> Res<()> {
+    // ASCII fast path: only the C0 controls other than \t \n \r, and DEL, are rejected.
+    if ascii && text.bytes().all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)) {
+        return Ok(());
+    }
+    for (i, c) in text.chars().enumerate() {
         let ok = matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}');
         if !ok {
-            return Err(reader_error(chars, i, c));
+            return Err(reader_error(text, i, c));
         }
     }
     Ok(())
@@ -170,11 +183,13 @@ fn check_printable(chars: &[char]) -> Res<()> {
 
 impl Scanner {
     pub fn new(text: &str) -> Res<Scanner> {
-        let chars: Vec<char> = text.chars().collect();
-        check_printable(&chars)?;
+        let ascii = text.is_ascii();
+        check_printable(text, ascii)?;
         let mut s = Scanner {
-            chars,
+            text: text.to_owned(),
+            ascii,
             pointer: 0,
+            peek_memo: Cell::new((0, 0, 0)),
             index: 0,
             line: 0,
             column: 0,
@@ -194,19 +209,74 @@ impl Scanner {
 
     // ---- reader ----
 
+    /// The `k`-th char ahead of the cursor (`'\0'` past the end).
     fn peek(&self, k: usize) -> char {
-        self.chars.get(self.pointer + k).copied().unwrap_or('\0')
+        if self.ascii {
+            return self
+                .text
+                .as_bytes()
+                .get(self.pointer + k)
+                .map_or('\0', |&b| b as char);
+        }
+        let first = self.text.as_bytes().get(self.pointer + k).filter(|_| k == 0);
+        if let Some(&b) = first.filter(|b| b.is_ascii()) {
+            return b as char;
+        }
+        // Sequential `peek(len)` loops stay linear: resume from the last offset.
+        let (p, mut ck, mut off) = self.peek_memo.get();
+        if p != self.pointer || ck > k {
+            (ck, off) = (0, 0);
+        }
+        let rest = &self.text[self.pointer..];
+        let mut it = rest[off..].chars();
+        while ck < k {
+            match it.next() {
+                Some(c) => off += c.len_utf8(),
+                None => return '\0',
+            }
+            ck += 1;
+        }
+        self.peek_memo.set((self.pointer, ck, off));
+        it.next().unwrap_or('\0')
     }
 
-    fn prefix(&self, n: usize) -> String {
-        let end = (self.pointer + n).min(self.chars.len());
-        self.chars[self.pointer..end].iter().collect()
+    /// The next `n` chars (fewer at the end of the input).
+    fn prefix(&self, n: usize) -> &str {
+        let rest = &self.text[self.pointer..];
+        if self.ascii {
+            return &rest[..n.min(rest.len())];
+        }
+        &rest[..rest.char_indices().nth(n).map_or(rest.len(), |(i, _)| i)]
+    }
+
+    /// Number of chars from the cursor while `f` holds; `f('\0')` must be false.
+    fn span(&self, f: impl Fn(char) -> bool) -> usize {
+        if self.ascii {
+            let b = &self.text.as_bytes()[self.pointer..];
+            return b.iter().position(|&c| !f(c as char)).unwrap_or(b.len());
+        }
+        self.text[self.pointer..].chars().take_while(|&c| f(c)).count()
+    }
+
+    /// `forward(n)` for `n` chars known to contain no line break (or BOM).
+    fn skip(&mut self, n: usize) {
+        if self.ascii {
+            self.pointer += n;
+            self.index += n;
+            self.column += n;
+        } else {
+            let run = self.prefix(n);
+            let (bytes, feff) = (run.len(), run.matches('\u{feff}').count());
+            self.pointer += bytes;
+            self.index += n;
+            self.column += n - feff;
+        }
     }
 
     fn forward(&mut self, n: usize) {
         for _ in 0..n {
-            let ch = self.chars[self.pointer];
-            self.pointer += 1;
+            let ch = self.peek(0);
+            self.pointer += ch.len_utf8();
             self.index += 1;
             if matches!(ch, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
                 || (ch == '\r' && self.peek(0) != '\n')
@@ -604,13 +674,11 @@ impl Scanner {
             self.forward(1);
         }
         loop {
-            while self.peek(0) == ' ' {
-                self.forward(1);
-            }
+            let n = self.span(|c| c == ' ');
+            self.skip(n);
             if self.peek(0) == '#' {
-                while !is_breakz(self.peek(0)) {
-                    self.forward(1);
-                }
+                let n = self.span(|c| !is_breakz(c));
+                self.skip(n);
             }
             if !self.scan_line_break().is_empty() {
                 if self.flow_level == 0 {
@@ -622,7 +690,7 @@ impl Scanner {
         }
     }
 
-    fn scan_line_break(&mut self) -> String {
+    fn scan_line_break(&mut self) -> &'static str {
         match self.peek(0) {
             '\r' | '\n' | '\u{85}' => {
                 if self.peek(0) == '\r' && self.peek(1) == '\n' {
@@ -630,13 +698,13 @@ impl Scanner {
                 } else {
                     self.forward(1);
                 }
-                "\n".into()
+                "\n"
             }
             c @ ('\u{2028}' | '\u{2029}') => {
                 self.forward(1);
-                c.to_string()
+                if c == '\u{2028}' { "\u{2028}" } else { "\u{2029}" }
             }
-            _ => String::new(),
+            _ => "",
         }
     }
 
@@ -741,7 +809,7 @@ impl Scanner {
                 ),
             ));
         }
-        let v = self.prefix(len);
+        let v = self.prefix(len).to_owned();
         self.forward(len);
         if !is_spacez(self.peek(0)) {
             return Err(self.err(
@@ -768,7 +836,7 @@ impl Scanner {
         while self.peek(len).is_ascii_digit() {
             len += 1;
         }
-        let v = self.prefix(len);
+        let v = self.prefix(len).to_owned();
         self.forward(len);
         Ok(v)
     }
@@ -792,7 +860,7 @@ impl Scanner {
                 ),
             ));
         }
-        let value = self.prefix(len);
+        let value = self.prefix(len).to_owned();
         self.forward(len);
         let ch = self.peek(0);
         if !(is_blankz(ch) || "?:,]}%@`".contains(ch)) {
@@ -893,7 +961,7 @@ impl Scanner {
             }
             len += 1;
         }
-        let v = self.prefix(len);
+        let v = self.prefix(len).to_owned();
         self.forward(len);
         Ok(v)
     }
@@ -1060,16 +1128,13 @@ impl Scanner {
                 (breaks, end) = self.scan_block_scalar_breaks(indent);
             }
         }
-        let mut line_break = String::new();
+        let mut line_break = "";
         while self.column == indent && self.peek(0) != '\0' {
             chunks.push_str(&breaks);
             let leading_non_space = !matches!(self.peek(0), ' ' | '\t');
-            let mut len = 0;
-            while !is_breakz(self.peek(len)) {
-                len += 1;
-            }
-            chunks.push_str(&self.prefix(len));
-            self.forward(len);
+            let len = self.span(|c| !is_breakz(c));
+            chunks.push_str(self.prefix(len));
+            self.skip(len);
             line_break = self.scan_line_break();
             (breaks, end) = self.scan_block_scalar_breaks(indent);
             if self.column == indent && self.peek(0) != '\0' {
@@ -1166,25 +1231,24 @@ impl Scanner {
     ) -> Res<()> {
         let ctx = "while scanning a double-quoted scalar";
         loop {
-            let mut len = 0;
-            while !matches!(
-                self.peek(len),
-                '\'' | '"'
-                    | '\\'
-                    | '\0'
-                    | ' '
-                    | '\t'
-                    | '\r'
-                    | '\n'
-                    | '\u{85}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-            ) {
-                len += 1;
-            }
+            let len = self.span(|c| {
+                !matches!(
+                    c,
+                    '\'' | '"'
+                        | '\\'
+                        | '\0'
+                        | ' '
+                        | '\t'
+                        | '\r'
+                        | '\n'
+                        | '\u{85}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                )
+            });
             if len > 0 {
-                out.push_str(&self.prefix(len));
-                self.forward(len);
+                out.push_str(self.prefix(len));
+                self.skip(len);
             }
             let ch = self.peek(0);
             if !double && ch == '\'' && self.peek(1) == '\'' {
@@ -1267,12 +1331,10 @@ impl Scanner {
     }
 
     fn scan_flow_scalar_spaces(&mut self, start: Mark, out: &mut String) -> Res<()> {
-        let mut len = 0;
-        while matches!(self.peek(len), ' ' | '\t') {
-            len += 1;
-        }
-        let whitespaces = self.prefix(len);
-        self.forward(len);
+        let len = self.span(|c| matches!(c, ' ' | '\t'));
+        let ws0 = self.pointer;
+        self.skip(len);
+        let ws1 = self.pointer;
         let ch = self.peek(0);
         if ch == '\0' {
             return Err(self.err(
@@ -1291,7 +1353,7 @@ impl Scanner {
             }
             out.push_str(&breaks);
         } else {
-            out.push_str(&whitespaces);
+            out.push_str(&self.text[ws0..ws1]);
         }
         Ok(())
     }
@@ -1332,27 +1394,14 @@ impl Scanner {
             if self.peek(0) == '#' {
                 break;
             }
-            let mut len = 0;
-            loop {
-                let ch = self.peek(len);
-                let nx = self.peek(len + 1);
-                let flow = self.flow_level > 0;
-                if is_blankz(ch)
-                    || (ch == ':'
-                        && (is_blankz(nx) || (flow && matches!(nx, ',' | '[' | ']' | '{' | '}'))))
-                    || (flow && matches!(ch, ',' | '?' | '[' | ']' | '{' | '}'))
-                {
-                    break;
-                }
-                len += 1;
-            }
+            let len = self.plain_run();
             if len == 0 {
                 break;
             }
             self.allow_simple_key = false;
             chunks.push_str(&spaces);
-            chunks.push_str(&self.prefix(len));
-            self.forward(len);
+            chunks.push_str(self.prefix(len));
+            self.skip(len);
             end = self.mark();
             spaces = self.scan_plain_spaces();
             if spaces.is_empty()
@@ -1374,14 +1423,40 @@ impl Scanner {
         })
     }
 
-    fn scan_plain_spaces(&mut self) -> String {
-        let mut chunks = String::new();
+    /// Length in chars of the plain-scalar word at the cursor.
+    fn plain_run(&self) -> usize {
+        let flow = self.flow_level > 0;
+        let stop = |ch: char, nx: char| {
+            is_blankz(ch)
+                || (ch == ':'
+                    && (is_blankz(nx) || (flow && matches!(nx, ',' | '[' | ']' | '{' | '}'))))
+                || (flow && matches!(ch, ',' | '?' | '[' | ']' | '{' | '}'))
+        };
+        if self.ascii {
+            let b = &self.text.as_bytes()[self.pointer..];
+            let mut i = 0;
+            while i < b.len() && !stop(b[i] as char, b.get(i + 1).map_or('\0', |&c| c as char)) {
+                i += 1;
+            }
+            return i;
+        }
+        let mut it = self.text[self.pointer..].chars().peekable();
         let mut len = 0;
-        while self.peek(len) == ' ' {
+        while let Some(ch) = it.next() {
+            if stop(ch, it.peek().copied().unwrap_or('\0')) {
+                break;
+            }
             len += 1;
         }
-        let whitespaces = self.prefix(len);
-        self.forward(len);
+        len
+    }
+
+    fn scan_plain_spaces(&mut self) -> String {
+        let mut chunks = String::new();
+        let len = self.span(|c| c == ' ');
+        let ws0 = self.pointer;
+        self.skip(len);
+        let ws1 = self.pointer;
         if is_breakz(self.peek(0)) && self.peek(0) != '\0' {
             let lb = self.scan_line_break();
             self.allow_simple_key = true;
@@ -1408,8 +1483,8 @@ impl Scanner {
                 chunks.push(' ');
             }
             chunks.push_str(&breaks);
-        } else if !whitespaces.is_empty() {
-            chunks.push_str(&whitespaces);
+        } else if ws0 != ws1 {
+            chunks.push_str(&self.text[ws0..ws1]);
         }
         chunks
     }
