@@ -1,10 +1,13 @@
 #![doc = include_str!("../README.md")]
+#![deny(unsafe_code)]
 
 mod composer;
 mod error;
 mod node;
 mod resolve;
 mod scanner;
+#[allow(unsafe_code)]
+mod simd;
 mod value;
 
 pub use error::{Error, ErrorKind, Mark};

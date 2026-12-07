@@ -1,6 +1,7 @@
 //! Tokenizer: a port of PyYAML's `Reader` + `Scanner` (YAML 1.1).
 
 use crate::error::{Error, ErrorKind, Mark, Res, repr};
+use crate::simd::ByteSet;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -124,6 +125,12 @@ pub(crate) struct Scanner {
     keys: Vec<SimpleKey>,
 }
 
+// ASCII-mode stop sets for the vector search, mirroring the char predicates beside each use.
+static BREAKS: ByteSet = ByteSet::new(b"\r\n");
+static PLAIN_BLOCK: ByteSet = ByteSet::new(b" \t\r\n:");
+static PLAIN_FLOW: ByteSet = ByteSet::new(b" \t\r\n:,?[]{}");
+static FLOW_TEXT: ByteSet = ByteSet::new(b" \t\r\n'\"\\");
+
 fn is_breakz(c: char) -> bool {
     matches!(c, '\0' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
@@ -139,9 +146,8 @@ fn is_word(c: char) -> bool {
 
 fn reader_error(text: &str, at: usize, c: char) -> Box<Error> {
     let (mut line, mut column) = (0, 0);
-    let mut it = text.chars().take(at).peekable();
     let mut next = text.chars().skip(1);
-    while let Some(ch) = it.next() {
+    for ch in text.chars().take(at) {
         let after = next.next();
         if matches!(ch, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
             || (ch == '\r' && after != Some('\n'))
@@ -269,6 +275,14 @@ impl Scanner {
             .chars()
             .take_while(|&c| f(c))
             .count()
+    }
+
+    /// Like [`span`](Self::span), where `f(c)` is `!set.contains(c)` for ASCII `c`.
+    fn span_to(&self, set: &ByteSet, f: impl Fn(char) -> bool) -> usize {
+        if self.ascii {
+            return set.find(&self.text.as_bytes()[self.pointer..]);
+        }
+        self.span(f)
     }
 
     /// `forward(n)` for `n` chars known to contain no line break (or BOM).
@@ -712,7 +726,7 @@ impl Scanner {
             let n = self.span(|c| c == ' ');
             self.skip(n);
             if self.peek(0) == '#' {
-                let n = self.span(|c| !is_breakz(c));
+                let n = self.span_to(&BREAKS, |c| !is_breakz(c));
                 self.skip(n);
             }
             if !self.scan_line_break().is_empty() {
@@ -1011,7 +1025,7 @@ impl Scanner {
         let mut ch = self.peek(0);
         while ch.is_ascii_alphanumeric() || "-;/?:@&=+$,_.!~*'()[]%".contains(ch) {
             if ch == '%' {
-                out.push_str(&self.prefix(len));
+                out.push_str(self.prefix(len));
                 self.forward(len);
                 len = 0;
                 out.push_str(&self.scan_uri_escapes(name, start)?);
@@ -1021,7 +1035,7 @@ impl Scanner {
             ch = self.peek(len);
         }
         if len > 0 {
-            out.push_str(&self.prefix(len));
+            out.push_str(self.prefix(len));
             self.forward(len);
         }
         if out.is_empty() {
@@ -1052,7 +1066,7 @@ impl Scanner {
                     ));
                 }
             }
-            bytes.push(u8::from_str_radix(&self.prefix(2), 16).expect("hex"));
+            bytes.push(u8::from_str_radix(self.prefix(2), 16).expect("hex"));
             self.forward(2);
         }
         String::from_utf8(bytes).map_err(|e| {
@@ -1152,7 +1166,7 @@ impl Scanner {
                     ' ' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
                 ) {
                     if self.peek(0) != ' ' {
-                        b.push_str(&self.scan_line_break());
+                        b.push_str(self.scan_line_break());
                         end = self.mark();
                     } else {
                         self.forward(1);
@@ -1171,7 +1185,7 @@ impl Scanner {
         while self.column == indent && self.peek(0) != '\0' {
             chunks.push_str(&breaks);
             let leading_non_space = !matches!(self.peek(0), ' ' | '\t');
-            let len = self.span(|c| !is_breakz(c));
+            let len = self.span_to(&BREAKS, |c| !is_breakz(c));
             chunks.push_str(self.prefix(len));
             self.skip(len);
             line_break = self.scan_line_break();
@@ -1186,14 +1200,14 @@ impl Scanner {
                         chunks.push(' ');
                     }
                 } else {
-                    chunks.push_str(&line_break);
+                    chunks.push_str(line_break);
                 }
             } else {
                 break;
             }
         }
         if chomping != Some(false) {
-            chunks.push_str(&line_break);
+            chunks.push_str(line_break);
         }
         if chomping == Some(true) {
             chunks.push_str(&breaks);
@@ -1225,7 +1239,7 @@ impl Scanner {
             self.peek(0),
             '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
         ) {
-            chunks.push_str(&self.scan_line_break());
+            chunks.push_str(self.scan_line_break());
             end = self.mark();
             while self.column < indent && self.peek(0) == ' ' {
                 self.forward(1);
@@ -1270,7 +1284,7 @@ impl Scanner {
     ) -> Res<()> {
         let ctx = "while scanning a double-quoted scalar";
         loop {
-            let len = self.span(|c| {
+            let len = self.span_to(&FLOW_TEXT, |c| {
                 !matches!(
                     c,
                     '\'' | '"'
@@ -1341,7 +1355,7 @@ impl Scanner {
                             ));
                         }
                     }
-                    let code = u32::from_str_radix(&self.prefix(len), 16).expect("hex");
+                    let code = u32::from_str_radix(self.prefix(len), 16).expect("hex");
                     match char::from_u32(code) {
                         Some(c) => out.push(c),
                         None => {
@@ -1386,7 +1400,7 @@ impl Scanner {
             let mut breaks = String::new();
             self.scan_flow_scalar_breaks(start, &mut breaks)?;
             if lb != "\n" {
-                out.push_str(&lb);
+                out.push_str(lb);
             } else if breaks.is_empty() {
                 out.push(' ');
             }
@@ -1410,7 +1424,7 @@ impl Scanner {
                 self.forward(1);
             }
             if is_breakz(self.peek(0)) && self.peek(0) != '\0' {
-                out.push_str(&self.scan_line_break());
+                out.push_str(self.scan_line_break());
             } else {
                 return Ok(());
             }
@@ -1473,11 +1487,17 @@ impl Scanner {
         };
         if self.ascii {
             let b = &self.text.as_bytes()[self.pointer..];
+            let set = if flow { &PLAIN_FLOW } else { &PLAIN_BLOCK };
             let mut i = 0;
-            while i < b.len() && !stop(b[i] as char, b.get(i + 1).map_or('\0', |&c| c as char)) {
+            loop {
+                i += set.find(&b[i..]);
+                let nx = b.get(i + 1).map_or('\0', |&c| c as char);
+                // Only a ':' not ending the scalar (e.g. `a:b`) lets the run continue.
+                if i >= b.len() || stop(b[i] as char, nx) {
+                    return i;
+                }
                 i += 1;
             }
-            return i;
         }
         let mut it = self.text[self.pointer..].chars().peekable();
         let mut len = 0;
@@ -1511,7 +1531,7 @@ impl Scanner {
                     let n = self.span(|c| c == ' ');
                     self.skip(n);
                 } else {
-                    breaks.push_str(&self.scan_line_break());
+                    breaks.push_str(self.scan_line_break());
                     if self.doc_marker_here() {
                         return Cow::Borrowed("");
                     }
