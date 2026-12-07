@@ -103,6 +103,9 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
   * `timestamp`: `2001-12-14`, `2001-12-14t21:59:43.10-05:00`, `2001-12-14 21:59:43.10 -5`, ...
     (dates are validated; an impossible date is an error, as in Python)
   * `merge` (`<<`) and `value` (`=`, an error as a plain value, like PyYAML)
+    * Difference: PyYAML's `flatten_mapping` retags a `=` key node to `str` in place, so the same
+      node reached by an alias elsewhere (`? &a =\n: *a`) also loads as `"="`. `flatten_mapping` here does
+      not change nodes, so such an aliased `=` value is an error.
 * `SafeConstructor` types for explicit tags: `!!str !!int !!float !!bool !!null !!timestamp
   !!binary !!seq !!map !!set !!omap !!pairs`.
 * Node marks (`index`, `line`, `column` for both ends of every node) identical to PyYAML.
