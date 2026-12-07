@@ -214,22 +214,29 @@ impl Cx {
 
 /// Number of distinct nodes (by identity) reachable from `root`.
 fn distinct_nodes(root: &Node) -> usize {
-    fn walk(n: &Node, seen: &mut HashSet<*const Node>) {
-        if !seen.insert(n) {
-            return;
-        }
+    // `seen` only holds nodes with more than one owner; a sole-owned node is visited exactly once.
+    fn walk(n: &Node, seen: &mut HashSet<*const Node, PtrBuild>, unique: &mut usize) {
         match &n.kind {
             NodeKind::Scalar { .. } => {}
-            NodeKind::Sequence { items, .. } => items.iter().for_each(|i| walk(i, seen)),
+            NodeKind::Sequence { items, .. } => items.iter().for_each(|i| child(i, seen, unique)),
             NodeKind::Mapping { pairs, .. } => pairs.iter().for_each(|(k, v)| {
-                walk(k, seen);
-                walk(v, seen);
+                child(k, seen, unique);
+                child(v, seen, unique);
             }),
         }
     }
-    let mut seen = HashSet::new();
-    walk(root, &mut seen);
-    seen.len()
+    fn child(n: &Rc<Node>, seen: &mut HashSet<*const Node, PtrBuild>, unique: &mut usize) {
+        if Rc::strong_count(n) == 1 {
+            *unique += 1;
+        } else if !seen.insert(Rc::as_ptr(n)) {
+            return;
+        }
+        walk(n, seen, unique);
+    }
+    let mut seen = HashSet::default();
+    let mut unique = 1; // root
+    walk(root, &mut seen, &mut unique);
+    seen.len() + unique
 }
 
 fn construct(n: &Node, cx: &mut Cx) -> Result<Value, Error> {

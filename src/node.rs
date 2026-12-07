@@ -1,6 +1,7 @@
 use crate::error::Mark;
 pub use crate::scanner::ScalarStyle;
 use std::borrow::Cow;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 pub const TAG_STR: &str = "tag:yaml.org,2002:str";
@@ -17,6 +18,24 @@ pub const TAG_BINARY: &str = "tag:yaml.org,2002:binary";
 pub const TAG_SET: &str = "tag:yaml.org,2002:set";
 pub const TAG_OMAP: &str = "tag:yaml.org,2002:omap";
 pub const TAG_PAIRS: &str = "tag:yaml.org,2002:pairs";
+
+/// Hashes a node address with one multiply (SipHash is wasted on pointer keys).
+#[derive(Default)]
+pub(crate) struct PtrHasher(u64);
+impl Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64 >> 4).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+pub(crate) type PtrBuild = BuildHasherDefault<PtrHasher>;
 
 /// A composed YAML node, like PyYAML's `compose` output: resolved tag, marks and presentation
 /// style are kept. An alias yields the *same* `Rc<Node>` as its anchor (marks point at the

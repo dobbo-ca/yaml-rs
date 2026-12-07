@@ -7,30 +7,12 @@ use crate::resolve::resolve_plain;
 use crate::scanner::{Payload, Scanner, T, Token};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 /// Deeper nesting is an error. At this limit the crate accepts 489..490 levels depending on the
 /// construct, never more than PyYAML 6.0.3 on CPython 3.15 does at the top of the stack
 /// (490..493). Parsing recurses: ~1 MiB of stack at the limit in release, ~6 MiB in debug.
 const MAX_DEPTH: usize = 491;
-
-/// Hashes a node address with one multiply (SipHash is wasted on pointer keys).
-#[derive(Default)]
-struct PtrHasher(u64);
-impl Hasher for PtrHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.0 = (n as u64 >> 4).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
 
 struct Anchor {
     start: Mark,
@@ -43,7 +25,7 @@ pub(crate) struct Composer {
     handles: HashMap<String, String>,
     anchors: HashMap<String, Anchor>,
     /// Subtree height of each collection (aliases included), keyed by node address.
-    heights: HashMap<*const Node, usize, BuildHasherDefault<PtrHasher>>,
+    heights: HashMap<*const Node, usize, PtrBuild>,
 }
 
 fn perr(ctx: Option<&str>, cm: Option<Mark>, problem: impl Into<String>, at: Mark) -> Box<Error> {
