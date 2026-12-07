@@ -1,7 +1,7 @@
 //! Throughput bench: `cargo run --release --example bench [-- DIR] [--hash]`.
 //! Generates a synthetic corpus (k8s, compose, GitHub Actions, OpenAPI, flat config) plus any
 //! `.yaml`/`.yml` files under DIR (default: none), and reports compose/load MB/s and allocations.
-//! `--only=SUBSTR` filters entries. `--hash` prints an output fingerprint per corpus entry so before/after runs can be diffed.
+//! `--only=SUBSTR` filters entries, `--ms=N` sets the measuring time per phase (default 400). `--hash` prints an output fingerprint per corpus entry so before/after runs can be diffed.
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -31,7 +31,10 @@ static A: Counting = Counting;
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 33
     }
     fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
@@ -76,7 +79,8 @@ fn compose(r: &mut Rng, target: usize) -> String {
 }
 
 fn gha(r: &mut Rng, target: usize) -> String {
-    let mut s = String::from("name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n");
+    let mut s =
+        String::from("name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n");
     let mut i = 0;
     while s.len() < target {
         let n = format!("job_{}_{}", r.pick(WORDS), i);
@@ -89,7 +93,8 @@ fn gha(r: &mut Rng, target: usize) -> String {
 }
 
 fn openapi(r: &mut Rng, target: usize) -> String {
-    let mut s = String::from("openapi: 3.0.3\ninfo:\n  title: Example API\n  version: 1.0.0\npaths:\n");
+    let mut s =
+        String::from("openapi: 3.0.3\ninfo:\n  title: Example API\n  version: 1.0.0\npaths:\n");
     let mut i = 0;
     while s.len() < target {
         let n = r.pick(WORDS);
@@ -115,24 +120,34 @@ fn flat(r: &mut Rng, target: usize) -> String {
     s
 }
 
-fn bench<T>(f: impl Fn() -> T, bytes: usize) -> (f64, usize) {
+fn bench<T>(f: impl Fn() -> T, bytes: usize, ms: u64) -> (f64, usize) {
     let a0 = ALLOCS.load(Relaxed);
     drop(f());
     let allocs = ALLOCS.load(Relaxed) - a0;
     let (mut n, t0) = (0u32, Instant::now());
-    while t0.elapsed() < Duration::from_millis(400) || n < 3 {
+    while t0.elapsed() < Duration::from_millis(ms) || n < 3 {
         drop(std::hint::black_box(f()));
         n += 1;
     }
-    (bytes as f64 * n as f64 / t0.elapsed().as_secs_f64() / 1e6, allocs)
+    (
+        bytes as f64 * n as f64 / t0.elapsed().as_secs_f64() / 1e6,
+        allocs,
+    )
 }
 
 fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
-            if !p.is_symlink() && !matches!(e.file_name().to_str(), Some("target" | "node_modules" | ".git")) {
+            if !p.is_symlink()
+                && !matches!(
+                    e.file_name().to_str(),
+                    Some("target" | "node_modules" | ".git")
+                )
+            {
                 walk(&p, out);
             }
         } else if matches!(p.extension().and_then(|x| x.to_str()), Some("yaml" | "yml")) {
@@ -146,7 +161,12 @@ fn main() {
     let hash = args.iter().any(|a| a == "--hash");
     let mut corpus: Vec<(String, String)> = Vec::new();
     let mut r = Rng(42);
-    for (label, sz) in [("1KiB", 1 << 10), ("64KiB", 64 << 10), ("1MiB", 1 << 20), ("5MiB", 5 << 20)] {
+    for (label, sz) in [
+        ("1KiB", 1 << 10),
+        ("64KiB", 64 << 10),
+        ("1MiB", 1 << 20),
+        ("5MiB", 5 << 20),
+    ] {
         corpus.push((format!("k8s-{label}"), k8s(&mut r, sz)));
         corpus.push((format!("compose-{label}"), compose(&mut r, sz)));
         corpus.push((format!("gha-{label}"), gha(&mut r, sz)));
@@ -176,7 +196,14 @@ fn main() {
     if n > 0 {
         corpus.push((format!("disk-{n}files"), disk));
     }
-    println!("{:<22}{:>10}{:>14}{:>12}{:>14}{:>12}", "corpus", "bytes", "compose MB/s", "allocs", "load MB/s", "allocs");
+    println!(
+        "{:<22}{:>10}{:>14}{:>12}{:>14}{:>12}",
+        "corpus", "bytes", "compose MB/s", "allocs", "load MB/s", "allocs"
+    );
+    let ms = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--ms="))
+        .map_or(400, |v| v.parse().unwrap());
     let only = args.iter().find_map(|a| a.strip_prefix("--only="));
     for (name, text) in &corpus {
         if only.is_some_and(|o| !name.contains(o)) {
@@ -188,8 +215,11 @@ fn main() {
             println!("{name} {:016x}", h.finish());
             continue;
         }
-        let (c, ca) = bench(|| yaml_rs::compose_all(text).unwrap(), text.len());
-        let (l, la) = bench(|| yaml_rs::load_all(text).unwrap(), text.len());
-        println!("{name:<22}{:>10}{c:>14.1}{ca:>12}{l:>14.1}{la:>12}", text.len());
+        let (c, ca) = bench(|| yaml_rs::compose_all(text).unwrap(), text.len(), ms);
+        let (l, la) = bench(|| yaml_rs::load_all(text).unwrap(), text.len(), ms);
+        println!(
+            "{name:<22}{:>10}{c:>14.1}{ca:>12}{l:>14.1}{la:>12}",
+            text.len()
+        );
     }
 }

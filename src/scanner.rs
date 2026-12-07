@@ -1,6 +1,7 @@
 //! Tokenizer: a port of PyYAML's `Reader` + `Scanner` (YAML 1.1).
 
 use crate::error::{Error, ErrorKind, Mark, Res, repr};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 
@@ -169,7 +170,11 @@ fn reader_error(text: &str, at: usize, c: char) -> Box<Error> {
 
 fn check_printable(text: &str, ascii: bool) -> Res<()> {
     // ASCII fast path: only the C0 controls other than \t \n \r, and DEL, are rejected.
-    if ascii && text.bytes().all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)) {
+    if ascii
+        && text
+            .bytes()
+            .all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
+    {
         return Ok(());
     }
     for (i, c) in text.chars().enumerate() {
@@ -210,6 +215,7 @@ impl Scanner {
     // ---- reader ----
 
     /// The `k`-th char ahead of the cursor (`'\0'` past the end).
+    #[inline]
     fn peek(&self, k: usize) -> char {
         if self.ascii {
             return self
@@ -218,7 +224,11 @@ impl Scanner {
                 .get(self.pointer + k)
                 .map_or('\0', |&b| b as char);
         }
-        let first = self.text.as_bytes().get(self.pointer + k).filter(|_| k == 0);
+        let first = self
+            .text
+            .as_bytes()
+            .get(self.pointer + k)
+            .filter(|_| k == 0);
         if let Some(&b) = first.filter(|b| b.is_ascii()) {
             return b as char;
         }
@@ -255,7 +265,10 @@ impl Scanner {
             let b = &self.text.as_bytes()[self.pointer..];
             return b.iter().position(|&c| !f(c as char)).unwrap_or(b.len());
         }
-        self.text[self.pointer..].chars().take_while(|&c| f(c)).count()
+        self.text[self.pointer..]
+            .chars()
+            .take_while(|&c| f(c))
+            .count()
     }
 
     /// `forward(n)` for `n` chars known to contain no line break (or BOM).
@@ -341,7 +354,8 @@ impl Scanner {
             return Ok(true);
         }
         self.stale_possible_simple_keys()?;
-        Ok(self.keys.iter().map(|k| k.token_number).min() == Some(self.tokens_taken))
+        // `keys` is ordered by token number (pushed as tokens are queued), so the oldest is first.
+        Ok(self.keys.first().map(|k| k.token_number) == Some(self.tokens_taken))
     }
 
     fn fetch_more_tokens(&mut self) -> Res<()> {
@@ -662,7 +676,28 @@ impl Scanner {
 
     fn check_plain(&self) -> bool {
         let ch = self.peek(0);
-        !(is_blankz(ch) || "-?:,[]{}#&*!|>'\"%@`".contains(ch))
+        !(is_blankz(ch)
+            || matches!(
+                ch,
+                '-' | '?'
+                    | ':'
+                    | ','
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '#'
+                    | '&'
+                    | '*'
+                    | '!'
+                    | '|'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '%'
+                    | '@'
+                    | '`'
+            ))
             || (!is_blankz(self.peek(1))
                 && (ch == '-' || (self.flow_level == 0 && (ch == '?' || ch == ':'))))
     }
@@ -702,7 +737,11 @@ impl Scanner {
             }
             c @ ('\u{2028}' | '\u{2029}') => {
                 self.forward(1);
-                if c == '\u{2028}' { "\u{2028}" } else { "\u{2029}" }
+                if c == '\u{2028}' {
+                    "\u{2028}"
+                } else {
+                    "\u{2029}"
+                }
             }
             _ => "",
         }
@@ -1389,7 +1428,7 @@ impl Scanner {
         let start = self.mark();
         let mut end = start;
         let indent = self.indent + 1;
-        let mut spaces = String::new();
+        let mut spaces = Cow::Borrowed("");
         loop {
             if self.peek(0) == '#' {
                 break;
@@ -1451,7 +1490,7 @@ impl Scanner {
         len
     }
 
-    fn scan_plain_spaces(&mut self) -> String {
+    fn scan_plain_spaces(&mut self) -> Cow<'static, str> {
         let mut chunks = String::new();
         let len = self.span(|c| c == ' ');
         let ws0 = self.pointer;
@@ -1461,7 +1500,7 @@ impl Scanner {
             let lb = self.scan_line_break();
             self.allow_simple_key = true;
             if self.doc_marker_here() {
-                return String::new();
+                return Cow::Borrowed("");
             }
             let mut breaks = String::new();
             while matches!(
@@ -1469,23 +1508,25 @@ impl Scanner {
                 ' ' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
             ) {
                 if self.peek(0) == ' ' {
-                    self.forward(1);
+                    let n = self.span(|c| c == ' ');
+                    self.skip(n);
                 } else {
                     breaks.push_str(&self.scan_line_break());
                     if self.doc_marker_here() {
-                        return String::new();
+                        return Cow::Borrowed("");
                     }
                 }
             }
+            if lb == "\n" && breaks.is_empty() {
+                return Cow::Borrowed(" ");
+            }
             if lb != "\n" {
-                chunks.push_str(&lb);
-            } else if breaks.is_empty() {
-                chunks.push(' ');
+                chunks.push_str(lb);
             }
             chunks.push_str(&breaks);
         } else if ws0 != ws1 {
             chunks.push_str(&self.text[ws0..ws1]);
         }
-        chunks
+        Cow::Owned(chunks)
     }
 }
