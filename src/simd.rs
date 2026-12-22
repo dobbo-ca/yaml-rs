@@ -4,6 +4,8 @@
 //! aarch64 when the CPU reports it and otherwise (or with the `scalar-only` feature, or when a
 //! test forces it) the scalar loop, which is always compiled. Both give identical results.
 
+// Only the NEON path reads these and only tests write them.
+#[cfg(any(test, target_arch = "aarch64"))]
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// A set of ASCII bytes, with the nibble tables the vector path indexes (`table_lo[b & 15] &
@@ -87,6 +89,7 @@ impl ByteSet {
     }
 }
 
+#[cfg(any(test, target_arch = "aarch64"))]
 static FORCE_SCALAR: AtomicBool = AtomicBool::new(false);
 
 /// Test hook: route [`ByteSet::find`] through the scalar path.
