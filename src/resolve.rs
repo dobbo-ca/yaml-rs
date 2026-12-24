@@ -119,7 +119,7 @@ fn is_float(b: &[u8]) -> bool {
         .count();
     let rest = &unsigned[n..];
     match rest.first() {
-        Some(b'.') => mantissa_exp_after_dot(&rest[1..]),
+        Some(b'.') => mantissa_exp(&rest[1..]),
         Some(b':') => {
             // groups, then a dot, then [0-9_]*
             let Some(dot) = rest.iter().position(|&c| c == b'.') else {
@@ -132,17 +132,8 @@ fn is_float(b: &[u8]) -> bool {
     }
 }
 
-/// `[0-9][0-9_]*(?:[eE][-+][0-9]+)?` (starting at the first digit).
+/// `[0-9_]*(?:[eE][-+][0-9]+)?` after the dot; the `.5` caller checks the first digit itself.
 fn mantissa_exp(b: &[u8]) -> bool {
-    let n = b
-        .iter()
-        .take_while(|&&c| c.is_ascii_digit() || c == b'_')
-        .count();
-    exp_tail(&b[n..])
-}
-
-/// `[0-9_]*(?:[eE][-+][0-9]+)?` after the dot.
-fn mantissa_exp_after_dot(b: &[u8]) -> bool {
     let n = b
         .iter()
         .take_while(|&&c| c.is_ascii_digit() || c == b'_')
