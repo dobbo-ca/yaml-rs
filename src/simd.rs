@@ -1,8 +1,8 @@
 //! Byte-class search: the first byte of a haystack that belongs to a fixed set of ASCII bytes.
 //!
 //! The only module with `unsafe`. The safe entry point is [`ByteSet::find`]; it picks NEON on
-//! aarch64 when the CPU reports it and otherwise (or with the `scalar-only` feature, or when a
-//! test forces it) the scalar loop, which is always compiled. Both give identical results.
+//! aarch64 when the CPU reports it and otherwise (or when a test forces it) the scalar loop,
+//! which is always compiled. Both give identical results.
 
 // Only the NEON path reads these and only tests write them.
 #[cfg(any(test, target_arch = "aarch64"))]
@@ -101,19 +101,7 @@ pub(crate) fn force_scalar(on: bool) {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn use_vector() -> bool {
-    use std::sync::atomic::AtomicU8;
-    static DETECTED: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 no, 2 yes
-    if cfg!(feature = "scalar-only") || FORCE_SCALAR.load(Relaxed) {
-        return false;
-    }
-    match DETECTED.load(Relaxed) {
-        0 => {
-            let yes = std::arch::is_aarch64_feature_detected!("neon");
-            DETECTED.store(if yes { 2 } else { 1 }, Relaxed);
-            yes
-        }
-        d => d == 2,
-    }
+    !FORCE_SCALAR.load(Relaxed) && std::arch::is_aarch64_feature_detected!("neon")
 }
 
 #[cfg(test)]

@@ -14,7 +14,3 @@ categories = ["parser-implementations"]
 name = "yaml_rs"
 
 [dependencies]
-
-[features]
-# Never use vector instructions in the scanner (the scalar path is always compiled).
-scalar-only = []
