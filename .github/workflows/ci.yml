@@ -1,13 +1,15 @@
 name: ci
+# Runs from /ci on a PR (pr.yml) or by hand. No cache: the crate has no dependencies.
 on:
-  pull_request: {}
-  push: { branches: [main] }
+  workflow_call:
+    inputs:
+      ref:
+        description: PR head to test (set by pr.yml)
+        type: string
+        required: true
   workflow_dispatch: {}
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -17,6 +19,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -29,7 +32,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false, lfs: false }
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --all-targets
   msrv:
@@ -37,5 +40,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
       - run: rustup toolchain install 1.99 --profile minimal
       - run: cargo +1.99 test --all-targets
