@@ -11,10 +11,12 @@ jobs:
     permissions: { contents: read, pull-requests: read, statuses: write }
     with:
       runner: ubuntu-latest
+      # The gate counts .md as docs, but src/lib.rs compiles README.md (doc = include_str!).
+      filters: '{"compiled_md": "^README\\.md$"}'
 
   test:
     needs: gate
-    if: needs.gate.outputs.code == 'true'
+    if: needs.gate.outputs.code == 'true' || fromJSON(needs.gate.outputs.hit).compiled_md == 'true'
     concurrency:
       group: ci-test-${{ github.event.issue.number }}
       cancel-in-progress: true
