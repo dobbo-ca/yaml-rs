@@ -106,8 +106,11 @@ struct SimpleKey {
 
 pub(crate) struct Scanner {
     text: String,
-    /// Whole input is ASCII: byte offsets equal char offsets and the hot loops scan bytes.
+    /// Whole input is ASCII: byte offsets equal char offsets.
     ascii: bool,
+    /// No NEL, LS or PS in the input, so every byte the hot loops stop at is ASCII and they can
+    /// search UTF-8 bytes directly.
+    byte_scan: bool,
     /// Byte offset of the cursor into `text`.
     pointer: usize,
     /// Non-ASCII `peek` memo: `(pointer, k, byte offset of char k from pointer)`.
@@ -125,7 +128,7 @@ pub(crate) struct Scanner {
     keys: Vec<SimpleKey>,
 }
 
-// ASCII-mode stop sets for the vector search, mirroring the char predicates beside each use.
+// `byte_scan` stop sets for the vector search, mirroring the char predicates beside each use.
 static BREAKS: ByteSet = ByteSet::new(b"\r\n");
 static PLAIN_BLOCK: ByteSet = ByteSet::new(b" \t\r\n:");
 static PLAIN_FLOW: ByteSet = ByteSet::new(b" \t\r\n:,?[]{}");
@@ -174,31 +177,58 @@ fn reader_error(text: &str, at: usize, c: char) -> Box<Error> {
     ))
 }
 
-fn check_printable(text: &str, ascii: bool) -> Res<()> {
+/// Whether UTF-8 text may hold an unprintable char, NEL, LS or PS: an unprintable ASCII byte,
+/// or the leading bytes of U+0080..U+009F, U+2028, U+2029, U+FFFE or U+FFFF.
+fn may_be_special(b: &[u8]) -> bool {
+    let control = b.iter().fold(false, |f, &a| {
+        f | (a < 0x20) & (a != b'\t') & (a != b'\n') & (a != b'\r') | (a == 0x7f)
+    });
+    let pairs = b.iter().zip(b.iter().skip(1)).fold(false, |f, (&a, &c)| {
+        f | (a == 0xc2) & (c < 0xa0) | (a == 0xef) & (c == 0xbf)
+    });
+    let breaks = b
+        .iter()
+        .zip(b.iter().skip(1))
+        .zip(b.iter().skip(2))
+        .fold(false, |f, ((&a, &c), &d)| {
+            f | (a == 0xe2) & (c == 0x80) & (d & 0xfe == 0xa8)
+        });
+    control | pairs | breaks
+}
+
+/// Rejects unprintable chars; `Ok(true)` if the input also has no NEL, LS or PS.
+fn check_printable(text: &str, ascii: bool) -> Res<bool> {
     // ASCII fast path: only the C0 controls other than \t \n \r, and DEL, are rejected.
     if ascii
         && text
             .bytes()
             .all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
     {
-        return Ok(());
+        return Ok(true);
     }
+    // Vectorizable pre-check for non-ASCII input: no unprintable char, NEL, LS or PS.
+    if !ascii && !may_be_special(text.as_bytes()) {
+        return Ok(true);
+    }
+    let mut byte_scan = true;
     for (i, c) in text.chars().enumerate() {
         let ok = matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}');
         if !ok {
             return Err(reader_error(text, i, c));
         }
+        byte_scan &= !matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
     }
-    Ok(())
+    Ok(byte_scan)
 }
 
 impl Scanner {
     pub fn new(text: &str) -> Res<Scanner> {
         let ascii = text.is_ascii();
-        check_printable(text, ascii)?;
+        let byte_scan = check_printable(text, ascii)?;
         let mut s = Scanner {
             text: text.to_owned(),
             ascii,
+            byte_scan,
             pointer: 0,
             peek_memo: Cell::new((0, 0, 0)),
             index: 0,
@@ -230,13 +260,12 @@ impl Scanner {
                 .get(self.pointer + k)
                 .map_or('\0', |&b| b as char);
         }
-        let first = self
-            .text
-            .as_bytes()
-            .get(self.pointer + k)
-            .filter(|_| k == 0);
-        if let Some(&b) = first.filter(|b| b.is_ascii()) {
-            return b as char;
+        // While the chars up to the `k`-th are ASCII, byte `k` is char `k`.
+        if k < 4
+            && let Some(b) = self.text.as_bytes().get(self.pointer..=self.pointer + k)
+            && b.is_ascii()
+        {
+            return b[k] as char;
         }
         // Sequential `peek(len)` loops stay linear: resume from the last offset.
         let (p, mut ck, mut off) = self.peek_memo.get();
@@ -256,36 +285,35 @@ impl Scanner {
         it.next().unwrap_or('\0')
     }
 
-    /// The next `n` chars (fewer at the end of the input).
+    /// The next `n` bytes (fewer at the end of the input). `n` is a [`span`](Self::span) or
+    /// [`plain_run`](Self::plain_run) length, or a count of ASCII chars.
     fn prefix(&self, n: usize) -> &str {
         let rest = &self.text[self.pointer..];
-        if self.ascii {
-            return &rest[..n.min(rest.len())];
-        }
-        &rest[..rest.char_indices().nth(n).map_or(rest.len(), |(i, _)| i)]
+        &rest[..n.min(rest.len())]
     }
 
-    /// Number of chars from the cursor while `f` holds; `f('\0')` must be false.
+    /// Length in bytes of the run from the cursor while `f` holds; `f('\0')` must be false.
     fn span(&self, f: impl Fn(char) -> bool) -> usize {
         if self.ascii {
             let b = &self.text.as_bytes()[self.pointer..];
             return b.iter().position(|&c| !f(c as char)).unwrap_or(b.len());
         }
-        self.text[self.pointer..]
-            .chars()
-            .take_while(|&c| f(c))
-            .count()
+        let rest = &self.text[self.pointer..];
+        rest.char_indices()
+            .find(|&(_, c)| !f(c))
+            .map_or(rest.len(), |(i, _)| i)
     }
 
-    /// Like [`span`](Self::span), where `f(c)` is `!set.contains(c)` for ASCII `c`.
+    /// Like [`span`](Self::span), where `f(c)` is `!set.contains(c)` for ASCII `c` and true for
+    /// every other `c` but NEL, LS and PS.
     fn span_to(&self, set: &ByteSet, f: impl Fn(char) -> bool) -> usize {
-        if self.ascii {
+        if self.byte_scan {
             return set.find(&self.text.as_bytes()[self.pointer..]);
         }
         self.span(f)
     }
 
-    /// `forward(n)` for `n` chars known to contain no line break (or BOM).
+    /// `forward` over `n` bytes known to contain no line break.
     fn skip(&mut self, n: usize) {
         if self.ascii {
             self.pointer += n;
@@ -293,10 +321,16 @@ impl Scanner {
             self.column += n;
         } else {
             let run = self.prefix(n);
-            let (bytes, feff) = (run.len(), run.matches('\u{feff}').count());
-            self.pointer += bytes;
-            self.index += n;
-            self.column += n - feff;
+            // Runs are mostly short words: count char starts inline.
+            let chars = run.bytes().filter(|&b| b & 0xc0 != 0x80).count();
+            let feff = if chars == n {
+                0
+            } else {
+                run.matches('\u{feff}').count()
+            };
+            self.pointer += n;
+            self.index += chars;
+            self.column += chars - feff;
         }
     }
 
@@ -1476,7 +1510,7 @@ impl Scanner {
         })
     }
 
-    /// Length in chars of the plain-scalar word at the cursor.
+    /// Length in bytes of the plain-scalar word at the cursor.
     fn plain_run(&self) -> usize {
         let flow = self.flow_level > 0;
         let stop = |ch: char, nx: char| {
@@ -1485,7 +1519,7 @@ impl Scanner {
                     && (is_blankz(nx) || (flow && matches!(nx, ',' | '[' | ']' | '{' | '}'))))
                 || (flow && matches!(ch, ',' | '?' | '[' | ']' | '{' | '}'))
         };
-        if self.ascii {
+        if self.byte_scan {
             let b = &self.text.as_bytes()[self.pointer..];
             let set = if flow { &PLAIN_FLOW } else { &PLAIN_BLOCK };
             let mut i = 0;
@@ -1505,7 +1539,7 @@ impl Scanner {
             if stop(ch, it.peek().copied().unwrap_or('\0')) {
                 break;
             }
-            len += 1;
+            len += ch.len_utf8();
         }
         len
     }
@@ -1548,5 +1582,27 @@ impl Scanner {
             chunks.push_str(&self.text[ws0..ws1]);
         }
         Cow::Owned(chunks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every char the slow loop rejects, and NEL, LS and PS, must get past the pre-check.
+    #[test]
+    fn pre_check_misses_no_special_char() {
+        for c in '\0'..=char::MAX {
+            let special = !matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{7e}' | '\u{a0}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
+                || matches!(c, '\u{2028}' | '\u{2029}');
+            if special {
+                for s in [format!("{c}"), format!("\u{e9}{c}"), format!("{c}ab")] {
+                    assert!(may_be_special(s.as_bytes()), "{:04x}", c as u32);
+                }
+            }
+        }
+        assert!(!may_be_special(
+            "caf\u{e9} \u{2014} \u{1f600}\r\n\t".as_bytes()
+        ));
     }
 }
