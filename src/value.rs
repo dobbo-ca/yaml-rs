@@ -732,22 +732,50 @@ fn construct_map(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
     }
     let mut out: Vec<(Value, Value)> = Vec::new();
     let mut seen: HashMap<Key, usize> = HashMap::new();
-    for (k, v) in n.flatten_mapping()? {
-        let key = construct(&k, cx)?;
-        let Some(id) = key_of(&key) else {
+    // Without `<<` or `=` keys flattening is the identity, so skip its copy and its walk of the
+    // whole subtree. Under 1024 pairs it cannot hit the "merge expansion too large" bound either.
+    let flat;
+    let pairs = match n.pairs() {
+        Some(p)
+            if p.len() < 1024
+                && !p
+                    .iter()
+                    .any(|(k, _)| k.tag == TAG_MERGE || k.tag == TAG_VALUE) =>
+        {
+            p
+        }
+        _ => {
+            flat = n.flatten_mapping()?;
+            &flat
+        }
+    };
+    // Small maps (nearly all of them) are deduplicated by scanning `out`: no hashing, and string
+    // keys are compared in place instead of cloned.
+    let small = pairs.len() <= 8;
+    for (k, v) in pairs {
+        let key = construct(k, cx)?;
+        if matches!(key, Value::Seq(_) | Value::Map(_) | Value::Set(_)) {
             return Err(cerr(
                 Some("while constructing a mapping"),
                 n,
                 "found unhashable key",
             ));
+        }
+        let value = construct(v, cx)?;
+        let pos = if small {
+            out.iter().position(|(o, _)| match (o, &key) {
+                (Value::Str(a), Value::Str(b)) => a == b,
+                (Value::Str(_), _) | (_, Value::Str(_)) => false,
+                _ => key_of(o) == key_of(&key),
+            })
+        } else {
+            let id = key_of(&key).expect("hashable");
+            let pos = *seen.entry(id).or_insert(out.len());
+            (pos < out.len()).then_some(pos)
         };
-        let value = construct(&v, cx)?;
-        match seen.get(&id) {
-            Some(&pos) => out[pos].1 = value,
-            None => {
-                seen.insert(id, out.len());
-                out.push((key, value));
-            }
+        match pos {
+            Some(pos) => out[pos].1 = value,
+            None => out.push((key, value)),
         }
     }
     Ok(Value::Map(out))
