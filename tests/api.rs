@@ -491,3 +491,23 @@ fn timestamp_keys_compare_by_utc_instant() {
     let m = load("2001-12-15t02:59:43: a\n2001-12-15t02:59:43Z: b\n2001-12-15: c\n").unwrap();
     assert_eq!(m.as_map().unwrap().len(), 3);
 }
+
+#[test]
+fn repeated_keys_in_small_and_large_maps() {
+    // Maps of up to 8 pairs and larger ones deduplicate differently; both follow `dict`.
+    for filler in [0, 20] {
+        let pad: String = (0..filler).map(|i| format!("p{i}: 0\n")).collect();
+        let v = load(&format!(
+            "a: 1\n1: x\n'1': s\n1.0: y\ntrue: z\n.nan: 1\n.NaN: 2\na: 2\n{pad}"
+        ))
+        .unwrap();
+        let m = v.as_map().unwrap();
+        assert_eq!(m.len(), 4 + filler);
+        assert_eq!(m[0], (Value::Str("a".into()), Value::Int(2)));
+        assert_eq!(m[1], (Value::Int(1), Value::Str("z".into())));
+        assert_eq!(m[2], (Value::Str("1".into()), Value::Str("s".into())));
+        assert_eq!(m[3].1, Value::Int(2));
+        let err = load(&format!("{pad}? [a]\n: 1\n")).unwrap_err();
+        assert_eq!(err.problem, "found unhashable key");
+    }
+}
