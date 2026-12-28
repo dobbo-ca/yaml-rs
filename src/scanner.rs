@@ -202,10 +202,11 @@ fn may_be_special(b: &[u8]) -> bool {
 /// Rejects unprintable chars; `Ok(true)` if the input also has no NEL, LS or PS.
 fn check_printable(text: &str, ascii: bool) -> Res<bool> {
     // ASCII fast path: only the C0 controls other than \t \n \r, and DEL, are rejected.
+    // A fold without early exit, so the compiler can vectorize it.
     if ascii
-        && text
-            .bytes()
-            .all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
+        && !text.as_bytes().iter().fold(false, |f, &a| {
+            f | (a < 0x20) & (a != b'\t') & (a != b'\n') & (a != b'\r') | (a == 0x7f)
+        })
     {
         return Ok(true);
     }
