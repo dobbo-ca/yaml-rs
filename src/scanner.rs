@@ -119,6 +119,9 @@ pub(crate) struct Scanner {
     flow_level: i32,
     tokens: VecDeque<Token>,
     tokens_taken: usize,
+    /// `tokens[0]` is final. The composer peeks each token several times; only the first peek
+    /// needs the fetch and stale-key checks, as nothing moves until the token is taken.
+    head_ready: bool,
     indent: i64,
     indents: Vec<i64>,
     allow_simple_key: bool,
@@ -208,6 +211,7 @@ impl Scanner {
             flow_level: 0,
             tokens: VecDeque::new(),
             tokens_taken: 0,
+            head_ready: false,
             indent: -1,
             indents: Vec::new(),
             allow_simple_key: true,
@@ -345,19 +349,29 @@ impl Scanner {
 
     // ---- token queue ----
 
+    #[inline]
     pub fn peek_token(&mut self) -> Res<&Token> {
-        while self.need_more_tokens()? {
-            self.fetch_more_tokens()?;
+        if !self.head_ready {
+            self.fill_head()?;
         }
         Ok(&self.tokens[0])
     }
 
     pub fn get_token(&mut self) -> Res<Token> {
+        if !self.head_ready {
+            self.fill_head()?;
+        }
+        self.head_ready = false;
+        self.tokens_taken += 1;
+        Ok(self.tokens.pop_front().expect("token queued"))
+    }
+
+    fn fill_head(&mut self) -> Res<()> {
         while self.need_more_tokens()? {
             self.fetch_more_tokens()?;
         }
-        self.tokens_taken += 1;
-        Ok(self.tokens.pop_front().expect("token queued"))
+        self.head_ready = true;
+        Ok(())
     }
 
     fn need_more_tokens(&mut self) -> Res<bool> {
