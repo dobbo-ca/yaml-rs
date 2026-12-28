@@ -1439,6 +1439,9 @@ impl Scanner {
 
     fn scan_plain(&mut self) -> Res<Token> {
         let mut chunks = String::new();
+        // `text[from..to]` (words and the spaces between them on one line) is verbatim value text
+        // not yet in `chunks`; only a folded line break splits it.
+        let (mut from, mut to, mut line) = (self.pointer, self.pointer, self.line);
         let start = self.mark();
         let mut end = start;
         let indent = self.indent + 1;
@@ -1452,9 +1455,13 @@ impl Scanner {
                 break;
             }
             self.allow_simple_key = false;
-            chunks.push_str(&spaces);
-            chunks.push_str(self.prefix(len));
+            if self.line != line {
+                chunks.push_str(&self.text[from..to]);
+                chunks.push_str(&spaces);
+                (from, line) = (self.pointer, self.line);
+            }
             self.skip(len);
+            to = self.pointer;
             end = self.mark();
             spaces = self.scan_plain_spaces();
             if spaces.is_empty()
@@ -1464,6 +1471,7 @@ impl Scanner {
                 break;
             }
         }
+        chunks.push_str(&self.text[from..to]);
         Ok(Token {
             t: T::Scalar,
             start,
@@ -1545,7 +1553,8 @@ impl Scanner {
             }
             chunks.push_str(&breaks);
         } else if ws0 != ws1 {
-            chunks.push_str(&self.text[ws0..ws1]);
+            // Within a line only "non-empty" matters: `scan_plain` copies the spaces from the input.
+            return Cow::Borrowed(" ");
         }
         Cow::Owned(chunks)
     }
