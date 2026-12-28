@@ -320,18 +320,24 @@ impl Scanner {
             self.index += n;
             self.column += n;
         } else {
-            let run = self.prefix(n);
-            // Runs are mostly short words: count char starts inline.
-            let chars = run.bytes().filter(|&b| b & 0xc0 != 0x80).count();
-            let feff = if chars == n {
-                0
-            } else {
-                run.matches('\u{feff}').count()
-            };
-            self.pointer += n;
-            self.index += chars;
-            self.column += chars - feff;
+            self.skip_utf8(n);
         }
+    }
+
+    /// Out of line: inlined into the hot loops it slows ASCII input down.
+    #[inline(never)]
+    fn skip_utf8(&mut self, n: usize) {
+        let run = self.prefix(n);
+        // Runs are mostly short words: count char starts inline.
+        let chars = run.bytes().filter(|&b| b & 0xc0 != 0x80).count();
+        let feff = if chars == n {
+            0
+        } else {
+            run.matches('\u{feff}').count()
+        };
+        self.pointer += n;
+        self.index += chars;
+        self.column += chars - feff;
     }
 
     fn forward(&mut self, n: usize) {
