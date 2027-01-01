@@ -513,6 +513,73 @@ fn repeated_keys_in_small_and_large_maps() {
 }
 
 #[test]
+fn merge_work_is_bounded_across_aliased_maps() {
+    // Each `*b` merges 50 empty maps: no pairs come out, but every copy repeats the work.
+    let doc = format!(
+        "- &b {{<<: [{}]}}\n- &m {{<<: [{}]}}\n- [{}]\n",
+        vec!["{}"; 50].join(","),
+        vec!["*b"; 30].join(","),
+        vec!["*m"; 1000].join(",")
+    );
+    let e = load(&doc).unwrap_err();
+    assert!(e.problem.contains("expansion too large"), "{e}");
+}
+
+#[test]
+fn value_key_lookup_is_charged_to_the_alias_budget() {
+    // `!!str {..., =: x}` is read through its `=` key, here the last of 1000 pairs.
+    let doc = format!(
+        "- &m !!str {{{}, =: x}}\n- [{}]\n",
+        vec!["a"; 1000].join(","),
+        vec!["*m"; 2000].join(",")
+    );
+    let e = load(&doc).unwrap_err();
+    assert!(e.problem.contains("expansion too large"), "{e}");
+}
+
+#[test]
+fn aliased_scalar_text_does_not_multiply() {
+    fn text(v: &Value) -> usize {
+        match v {
+            Value::Str(s) | Value::BigInt(s) => s.len(),
+            Value::Bytes(b) => b.len(),
+            Value::Seq(v) => v.iter().map(text).sum(),
+            _ => 0,
+        }
+    }
+    for scalar in [
+        "x".repeat(20_000),
+        format!("0x{}", "f".repeat(2_000)),
+        format!("!!binary {}", "A".repeat(20_000)),
+    ] {
+        let doc = format!("- &s {scalar}\n- [{}]\n", vec!["*s"; 1000].join(","));
+        // Refusing the document is fine too.
+        if let Ok(v) = load(&doc) {
+            let (got, max) = (text(&v), 64 * doc.len());
+            assert!(got <= max, "{got} bytes from a {} byte document", doc.len());
+        }
+    }
+}
+
+#[test]
+fn value_key_text_is_not_copied_per_merge() {
+    let doc = format!(
+        "- &m {{? !!value \"{}\" : 1}}\n- {{<<: [{}]}}\n",
+        "x".repeat(20_000),
+        vec!["*m"; 500].join(",")
+    );
+    if let Ok(pairs) = root(&doc).items().unwrap()[1].flatten_mapping() {
+        // Key nodes may be shared; count each one once.
+        let keys: std::collections::HashMap<_, _> = pairs
+            .iter()
+            .map(|(k, _)| (std::rc::Rc::as_ptr(k), k.as_scalar().unwrap().len()))
+            .collect();
+        let (got, max) = (keys.values().sum::<usize>(), 64 * doc.len());
+        assert!(got <= max, "{got} bytes from a {} byte document", doc.len());
+    }
+}
+
+#[test]
 fn tag_prefix_does_not_multiply() {
     let doc = format!(
         "%TAG !a! {}\n---\n{}",
