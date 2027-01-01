@@ -131,9 +131,12 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
   before, which matches the YAML merge spec.
 * Aliased nodes are shared in the node tree but copied when constructing a `Value` (PyYAML
   shares the Python object). To stop "billion laughs" documents, construction fails with
-  "alias expansion too large" past 32x the number of distinct nodes (+1024); the nesting limit
-  also counts through aliases. `flatten_mapping` (merge keys) is bounded the same way ("merge
-  expansion too large").
+  "alias expansion too large" past 32x the number of distinct nodes (+1024), or past 32x the bytes
+  of scalar text (+64 MiB, once for the whole stream); the nesting limit also counts through
+  aliases. Merge keys are bounded by the same number of pairs ("merge expansion too large"), once
+  for all the mappings of a document, and per call in `flatten_mapping`.
+* A `%TAG` prefix is copied into every tag that uses it. Past 32x the size of the input (+1 MiB)
+  these copies are an error ("tag prefix expansion too large"); PyYAML has no limit.
 * `!!int`/`!!float` follow Python's `int()`/`float()` (surrounding whitespace, signs, `inf`,
   `nan`) except that non-ASCII Unicode digits are refused.
 * Malformed explicit-tag scalars where Python's `int()`/`base64` are lenient in odd ways
