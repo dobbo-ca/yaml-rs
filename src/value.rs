@@ -688,7 +688,15 @@ fn key_of(v: &Value) -> Option<Key> {
         Value::Int(i) => Key::Int(*i),
         Value::BigInt(s) => Key::Big(s.clone()),
         Value::Float(f) if f.is_nan() => Key::Nan,
-        Value::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e18 => Key::Int(*f as i64),
+        // Python compares a float and an int by their exact values, whatever their size.
+        Value::Float(f) if f.fract() == 0.0 => {
+            let i64s = i64::MIN as f64..-(i64::MIN as f64);
+            if i64s.contains(f) {
+                Key::Int(*f as i64)
+            } else {
+                Key::Big(format!("{f:.0}"))
+            }
+        }
         Value::Float(f) => Key::Float(f.to_bits()),
         Value::Str(s) => Key::Str(s.clone()),
         Value::Bytes(b) => Key::Bytes(b.clone()),

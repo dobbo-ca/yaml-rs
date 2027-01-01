@@ -580,3 +580,20 @@ fn node_equality_terminates_with_shared_aliases() {
     let equal = rx.recv_timeout(std::time::Duration::from_secs(10));
     assert_eq!(equal, Ok(true));
 }
+
+#[test]
+fn large_integral_float_keys_equal_integer_keys() {
+    for (int, float) in [
+        ("18446744073709551616", "1.8446744073709551616e+19"),
+        ("-18446744073709551616", "-1.8446744073709551616e+19"),
+        ("9223372036854774784", "9.223372036854774784e+18"),
+        ("9223372036854775808", "9.223372036854775808e+18"),
+    ] {
+        for pad in ["", ", a, b, c, d, e, f, g, h"] {
+            let v = load(&format!("{{{int}: first, {float}: last{pad}}}")).unwrap();
+            let m = v.as_map().unwrap();
+            assert_eq!(m[0].1, Value::Str("last".into()), "{int} and {float}");
+            assert!(m.iter().all(|(k, _)| !matches!(k, Value::Float(_))));
+        }
+    }
+}
