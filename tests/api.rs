@@ -529,6 +529,81 @@ fn tag_prefix_does_not_multiply() {
     }
 }
 
+#[test]
+fn long_integers_convert_exactly() {
+    // Digit by digit on decimal text, to check the conversion in halves.
+    fn sum(digits: &[u32], base: u32) -> String {
+        let mut dec = vec![0];
+        for &d in digits {
+            let mut carry = d;
+            for x in dec.iter_mut() {
+                carry += *x * base;
+                *x = carry % 10;
+                carry /= 10;
+            }
+            while carry > 0 {
+                dec.push(carry % 10);
+                carry /= 10;
+            }
+        }
+        dec.iter().rev().map(|d| d.to_string()).collect()
+    }
+    let mut seed = 1u32;
+    for n in [17, 447, 449, 640, 641, 896, 897, 1345, 1921, 2500] {
+        for (base, prefix, sep) in [(16, "0x", ""), (8, "0", ""), (2, "0b", ""), (60, "", ":")] {
+            for top in [true, false] {
+                let digits: Vec<u32> = (0..n)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let d = if top { base - 1 } else { (seed >> 16) % base };
+                        if i == 0 { d.max(1) } else { d }
+                    })
+                    .collect();
+                let text: Vec<String> = digits
+                    .iter()
+                    .map(|d| {
+                        if base == 60 {
+                            d.to_string()
+                        } else {
+                            format!("{d:x}")
+                        }
+                    })
+                    .collect();
+                let got = match load(&format!("!!int {prefix}{}", text.join(sep))).unwrap() {
+                    Value::BigInt(s) => s,
+                    Value::Int(i) => i.to_string(),
+                    v => panic!("{v:?}"),
+                };
+                assert_eq!(got, sum(&digits, base), "{n} digits in base {base}");
+            }
+        }
+    }
+    let hex = format!("0x{}", "f".repeat(2500));
+    let v = load(&format!("[&a {hex}, *a, !!int {{=: *a}}, {hex}]")).unwrap();
+    let v = v.as_seq().unwrap();
+    assert!(v.iter().all(|i| *i == v[0]) && matches!(v[0], Value::BigInt(_)));
+}
+
+#[test]
+fn long_integers_do_not_take_quadratic_time() {
+    let time = |doc: &str| {
+        (0..2)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let _ = load(doc);
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    // The same number of digits in one integer and in 20.
+    for (prefix, digits) in [("0x", "ffff"), ("1", ":1:1")] {
+        let int = |n: usize| format!("- {prefix}{}\n", digits.repeat(n));
+        let (one, many) = (time(&int(10_000)), time(&int(500).repeat(20)));
+        assert!(one < many * 6, "{prefix}: {one:?} against {many:?}");
+    }
+}
+
 /// 40 levels, each using the previous one twice: 2^40 paths through 81 nodes.
 fn alias_dag() -> std::rc::Rc<Node> {
     let mut doc = String::from("- &a0 x\n");

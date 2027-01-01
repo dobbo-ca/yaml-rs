@@ -326,14 +326,14 @@ fn py_int(s: &str, base: u32) -> Option<(bool, &str)> {
 
 const LIMB: u64 = 1_000_000_000;
 
-/// `acc = acc * 60 + add`, base-1e9 little-endian limbs, any size.
-fn mul60_add(acc: &mut Vec<u32>, add: &[u32]) {
+/// `acc = acc * mul + add`, base-1e9 little-endian limbs, any size (`mul` up to 2^30).
+fn mul_add(acc: &mut Vec<u32>, mul: u32, add: &[u32]) {
     let mut carry = 0u64;
     for i in 0..acc.len().max(add.len()) {
         if i == acc.len() {
             acc.push(0);
         }
-        let x = acc[i] as u64 * 60 + add.get(i).map_or(0, |&a| a as u64) + carry;
+        let x = acc[i] as u64 * mul as u64 + add.get(i).map_or(0, |&a| a as u64) + carry;
         acc[i] = (x % LIMB) as u32;
         carry = x / LIMB;
     }
@@ -343,6 +343,136 @@ fn mul60_add(acc: &mut Vec<u32>, add: &[u32]) {
     }
     while acc.last() == Some(&0) {
         acc.pop();
+    }
+}
+
+/// The number with these `digits` (most significant first) in base `base`. Long numbers are
+/// summed in halves, as digit by digit takes quadratic time.
+fn from_digits(digits: &[Vec<u32>], base: u32) -> Vec<u32> {
+    const PART: usize = 64;
+    // Parts from the right, so that each one weighs `base^PART` times the one before it.
+    let mut parts: Vec<Vec<u32>> = digits
+        .rchunks(PART)
+        .map(|part| {
+            let mut acc = Vec::new();
+            part.iter().for_each(|d| mul_add(&mut acc, base, d));
+            acc
+        })
+        .collect();
+    let mut weight = vec![1];
+    if parts.len() > 1 {
+        (0..PART).for_each(|_| mul_add(&mut weight, base, &[]));
+    }
+    while parts.len() > 1 {
+        for i in 0..parts.len() / 2 {
+            let mut sum = mul_limbs(&parts[2 * i + 1], &weight);
+            mul_add(&mut sum, 1, &parts[2 * i]);
+            parts[i] = sum;
+        }
+        if parts.len() % 2 == 1 {
+            let mid = parts.len() / 2;
+            parts.swap(mid, 2 * mid);
+        }
+        parts.truncate(parts.len().div_ceil(2));
+        if parts.len() > 1 {
+            weight = mul_limbs(&weight, &weight);
+        }
+    }
+    parts.pop().unwrap_or_default()
+}
+
+/// `a * b` by number-theoretic transform modulo the prime `2^64 - 2^32 + 1`.
+fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    // Base 1000: a column of the product stays far below the prime.
+    let n = (3 * (a.len() + b.len())).next_power_of_two();
+    let root = ntt_pow(7, (NTT_PRIME - 1) / n as u64);
+    let transform = |limbs: &[u32]| {
+        let mut v = Vec::with_capacity(n);
+        for &l in limbs {
+            v.extend([l % 1000, l / 1000 % 1000, l / 1_000_000].map(u64::from));
+        }
+        v.resize(n, 0);
+        ntt(&mut v, root);
+        v
+    };
+    let (mut x, y) = (transform(a), transform(b));
+    let scale = ntt_pow(n as u64, NTT_PRIME - 2); // 1 / n
+    for (x, y) in x.iter_mut().zip(y) {
+        *x = ntt_mul(ntt_mul(*x, y), scale);
+    }
+    ntt(&mut x, ntt_pow(root, NTT_PRIME - 2));
+    let mut carry = 0;
+    let mut out: Vec<u32> = x
+        .chunks(3)
+        .map(|c| {
+            let mut limb = 0;
+            for (&c, unit) in c.iter().zip([1, 1000, 1_000_000]) {
+                carry += c;
+                limb += carry % 1000 * unit;
+                carry /= 1000;
+            }
+            limb as u32
+        })
+        .collect();
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
+const NTT_PRIME: u64 = 0xffff_ffff_0000_0001;
+
+fn ntt_mul(a: u64, b: u64) -> u64 {
+    // 2^64 = 2^32 - 1 and 2^96 = -1 modulo the prime.
+    let x = a as u128 * b as u128;
+    let (low, mid, high) = (x as u64, (x >> 64) as u64 & 0xffff_ffff, (x >> 96) as u64);
+    let (mut r, borrow) = low.overflowing_sub(high);
+    if borrow {
+        r = r.wrapping_add(NTT_PRIME);
+    }
+    let (mut r, carry) = r.overflowing_add(mid * 0xffff_ffff);
+    if carry || r >= NTT_PRIME {
+        r = r.wrapping_sub(NTT_PRIME);
+    }
+    r
+}
+
+fn ntt_pow(mut b: u64, mut e: u64) -> u64 {
+    let mut r = 1;
+    while e > 0 {
+        if e & 1 == 1 {
+            r = ntt_mul(r, b);
+        }
+        b = ntt_mul(b, b);
+        e >>= 1;
+    }
+    r
+}
+
+/// In-place transform; `root` is a primitive root of unity of order `v.len()`, a power of two.
+fn ntt(v: &mut [u64], root: u64) {
+    let bits = v.len().trailing_zeros();
+    for i in 0..v.len() {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        if i < j {
+            v.swap(i, j);
+        }
+    }
+    for level in 1..=bits {
+        let step = ntt_pow(root, v.len() as u64 >> level);
+        let mut powers = vec![1; 1 << (level - 1)];
+        for i in 1..powers.len() {
+            powers[i] = ntt_mul(powers[i - 1], step);
+        }
+        for block in v.chunks_mut(1 << level) {
+            let (lo, hi) = block.split_at_mut(powers.len());
+            for ((a, b), &w) in lo.iter_mut().zip(hi).zip(&powers) {
+                let t = ntt_mul(*b, w);
+                let neg = NTT_PRIME - t;
+                *b = if *a >= t { *a - t } else { *a + neg };
+                *a = if *a >= neg { *a - neg } else { *a + t };
+            }
+        }
     }
 }
 
@@ -411,8 +541,8 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
         radix(v, 8)
     } else if v.contains(':') {
         // Python sums `int(part) * 60^k` over signed parts; keep the positive and negative
-        // contributions apart (Horner on each) so every step is unsigned limb arithmetic.
-        let (mut pos, mut neg_sum): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        // contributions apart so that every step is unsigned limb arithmetic.
+        let (mut pos, mut neg_sum): (Vec<Vec<u32>>, Vec<Vec<u32>>) = (Vec::new(), Vec::new());
         for part in v.split(':') {
             let (pneg, digits) = py_int(part, 10).ok_or_else(bad)?;
             let l: Vec<u32> = digits
@@ -425,9 +555,10 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
             } else {
                 (&mut pos, &mut neg_sum)
             };
-            mul60_add(hit, &l);
-            mul60_add(other, &[]);
+            hit.push(l);
+            other.push(Vec::new());
         }
+        let (mut pos, mut neg_sum) = (from_digits(&pos, 60), from_digits(&neg_sum, 60));
         let below = pos
             .len()
             .cmp(&neg_sum.len())
@@ -448,29 +579,19 @@ fn construct_int(n: &Node) -> Result<Value, Error> {
 
 /// Decimal text of the unsigned integer `digits` in base `r` (2, 8 or 16).
 fn radix_to_decimal(digits: &str, r: u32) -> String {
-    let mut limbs: Vec<u32> = vec![0]; // base 1e9, little endian
-    // Fold up to 30 bits of digits per pass over the limbs.
-    for chunk in digits.as_bytes().chunks(match r {
+    // Read up to 30 bits of digits as one digit of a larger base.
+    let width = match r {
         2 => 30,
         8 => 10,
         _ => 7,
-    }) {
-        let (mut mul, mut carry) = (1u64, 0u64);
-        for &c in chunk {
-            mul *= r as u64;
-            carry = carry * r as u64 + (c as char).to_digit(r).unwrap() as u64;
-        }
-        for l in limbs.iter_mut() {
-            let x = *l as u64 * mul + carry;
-            *l = (x % LIMB) as u32;
-            carry = x / LIMB;
-        }
-        while carry > 0 {
-            limbs.push((carry % LIMB) as u32);
-            carry /= LIMB;
-        }
-    }
-    limbs_text(&limbs)
+    };
+    let digits: Vec<Vec<u32>> = digits
+        .as_bytes()
+        .rchunks(width)
+        .rev()
+        .map(|c| vec![u32::from_str_radix(std::str::from_utf8(c).unwrap(), r).unwrap()])
+        .collect();
+    limbs_text(&from_digits(&digits, r.pow(width as u32)))
 }
 
 fn construct_float(n: &Node) -> Result<Value, Error> {
@@ -509,7 +630,7 @@ fn construct_float(n: &Node) -> Result<Value, Error> {
                 return Err(cerr(None, n, "int too large to convert to float"));
             }
             total += py_float(part)? * b;
-            mul60_add(&mut base, &[]);
+            mul_add(&mut base, 60, &[]);
         }
         Ok(sign(total))
     } else {
