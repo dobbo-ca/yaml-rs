@@ -82,13 +82,13 @@ impl Value {
 impl Node {
     /// Construct with PyYAML's `SafeLoader`: unknown tags are an error.
     pub fn to_value(&self) -> Result<Value, Error> {
-        construct(self, &mut Cx::new(self, false))
+        construct(self, &mut Cx::new(self, false, SPARE_TEXT))
     }
 
     /// Construct like graphify's permissive loader: any unknown `!`-prefixed tag is built as
     /// if the tag were absent (`!!python/...` and other `tag:` URIs still fail).
     pub fn to_value_permissive(&self) -> Result<Value, Error> {
-        construct(self, &mut Cx::new(self, true))
+        construct(self, &mut Cx::new(self, true, SPARE_TEXT))
     }
 
     /// The pairs of a mapping node with `<<` merge keys expanded, as PyYAML's
@@ -197,7 +197,7 @@ fn scalar<'a>(n: &'a Node, cx: &mut Cx) -> Result<&'a str, Error> {
             let at = pairs.iter().position(|(k, _)| k.tag == TAG_VALUE);
             cx.left = cx
                 .left
-                .checked_sub(at.unwrap_or(pairs.len()))
+                .checked_sub(at.map_or(pairs.len(), |at| at + 1))
                 .ok_or_else(too_large)?;
             match at {
                 Some(at) => scalar(&pairs[at].1, cx),
@@ -217,12 +217,15 @@ fn scalar<'a>(n: &'a Node, cx: &mut Cx) -> Result<&'a str, Error> {
 struct Cx {
     permissive: bool,
     left: usize,
-    /// Bytes of scalar text still allowed: `EXPANSION` times the document's own, plus
-    /// `NODE_TEXT` for every node `left` allows, so that short text never decides.
+    /// Bytes of scalar text still allowed: `EXPANSION` times the document's own, plus spare ones.
     text_left: usize,
     merge: Merge,
-    /// Long integers by the address of their text: converting one costs far more than copying it.
+    /// Whether any node has an alias.
+    aliases: bool,
+    /// Long numbers by the address of their text: converting one costs far more than copying it.
+    /// The same text can be read as both types (`!!int {=: *a}`).
     long_ints: HashMap<*const u8, Value, PtrBuild>,
+    long_floats: HashMap<*const u8, Value, PtrBuild>,
 }
 
 /// Flattening state, shared by all the mappings of one construction.
@@ -233,7 +236,10 @@ struct Merge {
 }
 
 const EXPANSION: usize = 32;
-const NODE_TEXT: usize = 64;
+/// Spare scalar text for a whole stream, so that a file which uses one long text many times loads.
+const SPARE_TEXT: usize = 64 << 20;
+/// Numbers with longer text are converted once, however many aliases they have.
+const LONG_NUMBER: usize = 32;
 
 impl Merge {
     fn new(nodes: usize) -> Merge {
@@ -245,21 +251,36 @@ impl Merge {
 }
 
 impl Cx {
-    fn new(root: &Node, permissive: bool) -> Cx {
-        let (nodes, text) = distinct_nodes(root);
-        let left = nodes * EXPANSION + 1024;
+    fn new(root: &Node, permissive: bool, spare_text: usize) -> Cx {
+        let (nodes, shared, text) = distinct_nodes(root);
         Cx {
             permissive,
-            left,
-            text_left: (left * NODE_TEXT).saturating_add(text.saturating_mul(EXPANSION)),
+            left: nodes * EXPANSION + 1024,
+            text_left: text.saturating_mul(EXPANSION).saturating_add(spare_text),
             merge: Merge::new(nodes),
+            aliases: shared > 0,
             long_ints: HashMap::default(),
+            long_floats: HashMap::default(),
         }
     }
 }
 
-/// Number of distinct nodes (by identity) reachable from `root`, and the bytes of their scalars.
-fn distinct_nodes(root: &Node) -> (usize, usize) {
+/// Construct every document of a stream; they share the spare text.
+pub(crate) fn construct_all(docs: &[Rc<Node>], permissive: bool) -> Result<Vec<Value>, Error> {
+    let mut spare = SPARE_TEXT;
+    docs.iter()
+        .map(|n| {
+            let mut cx = Cx::new(n, permissive, spare);
+            let v = construct(n, &mut cx)?;
+            spare = spare.min(cx.text_left);
+            Ok(v)
+        })
+        .collect()
+}
+
+/// Number of distinct nodes (by identity) reachable from `root`, how many of them have more than
+/// one owner, and the bytes of their scalars.
+fn distinct_nodes(root: &Node) -> (usize, usize, usize) {
     // `seen` only holds nodes with more than one owner; a sole-owned node is visited exactly once.
     #[derive(Default)]
     struct Count {
@@ -287,7 +308,7 @@ fn distinct_nodes(root: &Node) -> (usize, usize) {
     }
     let mut c = Count::default();
     walk(root, &mut c);
-    (c.seen.len() + c.unique + 1, c.text) // + 1: root
+    (c.seen.len() + c.unique + 1, c.seen.len(), c.text) // + 1: root
 }
 
 fn construct(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
@@ -301,8 +322,8 @@ fn construct(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
             Ok(Value::Null)
         }
         TAG_BOOL => construct_bool(n, cx),
-        TAG_INT => construct_int(n, cx),
-        TAG_FLOAT => construct_float(n, cx),
+        TAG_INT => construct_number(n, cx, false),
+        TAG_FLOAT => construct_number(n, cx, true),
         TAG_BINARY => construct_binary(n, cx),
         TAG_TIMESTAMP => construct_timestamp(n, cx),
         TAG_STR => Ok(Value::Str(scalar(n, cx)?.to_string())),
@@ -397,21 +418,23 @@ fn mul_add(acc: &mut Vec<u32>, mul: u32, add: &[u32]) {
     }
 }
 
-/// The number with these `digits` (most significant first) in base `base`. Long numbers are
-/// summed in halves, as digit by digit takes quadratic time.
-fn from_digits(digits: &[Vec<u32>], base: u32) -> Vec<u32> {
-    const PART: usize = 64;
+/// The number with these `digits` (most significant first) in base `base`. Digit by digit takes
+/// quadratic time, so numbers over `2 * PART` digits (where `mul_limbs` pays off) go in halves.
+fn from_digits<D: AsRef<[u32]>>(digits: &[D], base: u32) -> Vec<u32> {
+    const PART: usize = 1024;
+    let long = digits.len() > 2 * PART;
     // Parts from the right, so that each one weighs `base^PART` times the one before it.
     let mut parts: Vec<Vec<u32>> = digits
-        .rchunks(PART)
+        .rchunks(if long { PART } else { 2 * PART })
         .map(|part| {
             let mut acc = Vec::new();
-            part.iter().for_each(|d| mul_add(&mut acc, base, d));
+            part.iter()
+                .for_each(|d| mul_add(&mut acc, base, d.as_ref()));
             acc
         })
         .collect();
     let mut weight = vec![1];
-    if parts.len() > 1 {
+    if long {
         (0..PART).for_each(|_| mul_add(&mut weight, base, &[]));
     }
     while parts.len() > 1 {
@@ -551,15 +574,21 @@ fn limbs_text(l: &[u32]) -> String {
     text
 }
 
-fn construct_int(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
+fn construct_number(n: &Node, cx: &mut Cx, float: bool) -> Result<Value, Error> {
     let text = scalar(n, cx)?;
-    if let Some(v) = cx.long_ints.get(&text.as_ptr()) {
+    let (seen, convert): (_, fn(&Node, &str) -> _) = if float {
+        (&mut cx.long_floats, float_value)
+    } else {
+        (&mut cx.long_ints, int_value)
+    };
+    if text.len() <= LONG_NUMBER || !cx.aliases {
+        return convert(n, text);
+    }
+    if let Some(v) = seen.get(&text.as_ptr()) {
         return Ok(v.clone());
     }
-    let v = int_value(n, text)?;
-    if text.len() > 1000 {
-        cx.long_ints.insert(text.as_ptr(), v.clone());
-    }
+    let v = convert(n, text)?;
+    seen.insert(text.as_ptr(), v.clone());
     Ok(v)
 }
 
@@ -603,6 +632,15 @@ fn int_value(n: &Node, text: &str) -> Result<Value, Error> {
     } else if v.starts_with('0') {
         radix(v, 8)
     } else if v.contains(':') {
+        // Short ones, such as times of day, without limb arithmetic.
+        let small = v.split(':').try_fold(0i64, |sum, part| {
+            let (pneg, digits) = py_int(part, 10)?;
+            let d: i64 = digits.parse().ok()?;
+            sum.checked_mul(60)?.checked_add(if pneg { -d } else { d })
+        });
+        if let Some(i) = small.and_then(|i| i.checked_mul(if neg { -1 } else { 1 })) {
+            return Ok(Value::Int(i));
+        }
         // Python sums `int(part) * 60^k` over signed parts; keep the positive and negative
         // contributions apart so that every step is unsigned limb arithmetic.
         let (mut pos, mut neg_sum): (Vec<Vec<u32>>, Vec<Vec<u32>>) = (Vec::new(), Vec::new());
@@ -642,22 +680,25 @@ fn int_value(n: &Node, text: &str) -> Result<Value, Error> {
 
 /// Decimal text of the unsigned integer `digits` in base `r` (2, 8 or 16).
 fn radix_to_decimal(digits: &str, r: u32) -> String {
+    if let Ok(i) = u128::from_str_radix(digits, r) {
+        return i.to_string();
+    }
     // Read up to 30 bits of digits as one digit of a larger base.
     let width = match r {
         2 => 30,
         8 => 10,
         _ => 7,
     };
-    let digits: Vec<Vec<u32>> = digits
+    let digits: Vec<[u32; 1]> = digits
         .as_bytes()
         .rchunks(width)
         .rev()
-        .map(|c| vec![u32::from_str_radix(std::str::from_utf8(c).unwrap(), r).unwrap()])
+        .map(|c| [u32::from_str_radix(std::str::from_utf8(c).unwrap(), r).unwrap()])
         .collect();
     limbs_text(&from_digits(&digits, r.pow(width as u32)))
 }
 
-fn construct_float(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
+fn float_value(n: &Node, text: &str) -> Result<Value, Error> {
     let bad = || {
         cerr(
             None,
@@ -666,7 +707,7 @@ fn construct_float(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
         )
     };
     // PyYAML looks at the raw text; only the final `float()` call strips whitespace.
-    let raw = scalar(n, cx)?.replace('_', "").to_lowercase();
+    let raw = text.replace('_', "").to_lowercase();
     let (neg, v) = match raw.as_bytes().first() {
         Some(b'-') => (true, &raw[1..]),
         Some(b'+') => (false, &raw[1..]),
@@ -687,8 +728,12 @@ fn construct_float(n: &Node, cx: &mut Cx) -> Result<Value, Error> {
         // Python multiplies each part by the exact int 60^k, converted to f64 once.
         let mut total = 0.0;
         let mut base = vec![1u32];
-        for part in v.split(':').rev() {
-            let b: f64 = limbs_text(&base).parse().unwrap();
+        for (k, part) in v.split(':').rev().enumerate() {
+            // Both conversions round to the nearest float; the first one is fast.
+            let b = match 60u128.checked_pow(k as u32) {
+                Some(b) => b as f64,
+                None => limbs_text(&base).parse().unwrap(),
+            };
             if b.is_infinite() {
                 return Err(cerr(None, n, "int too large to convert to float"));
             }

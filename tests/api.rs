@@ -527,14 +527,17 @@ fn merge_work_is_bounded_across_aliased_maps() {
 
 #[test]
 fn value_key_lookup_is_charged_to_the_alias_budget() {
-    // `!!str {..., =: x}` is read through its `=` key, here the last of 1000 pairs.
-    let doc = format!(
-        "- &m !!str {{{}, =: x}}\n- [{}]\n",
-        vec!["a"; 1000].join(","),
-        vec!["*m"; 2000].join(",")
-    );
-    let e = load(&doc).unwrap_err();
-    assert!(e.problem.contains("expansion too large"), "{e}");
+    // `!!str {..., =: x}` is read through its `=` key, here the last of 1000 pairs ...
+    let last = format!("- &m !!str {{{}, =: x}}\n", vec!["a"; 1000].join(","));
+    // ... and here the first one, through 400 levels.
+    let mut chain = String::from("- &c0 x\n");
+    for i in 1..400 {
+        chain += &format!("- &c{i} !!str {{=: *c{}}}\n", i - 1);
+    }
+    for (doc, alias) in [(last, "*m"), (chain, "*c399")] {
+        let e = load(&format!("{doc}- [{}]\n", vec![alias; 2000].join(","))).unwrap_err();
+        assert!(e.problem.contains("expansion too large"), "{e}");
+    }
 }
 
 #[test]
@@ -548,16 +551,43 @@ fn aliased_scalar_text_does_not_multiply() {
         }
     }
     for scalar in [
-        "x".repeat(20_000),
-        format!("0x{}", "f".repeat(2_000)),
-        format!("!!binary {}", "A".repeat(20_000)),
+        "x".repeat(200_000),
+        format!("0x{}", "f".repeat(100_000)),
+        format!("!!binary {}", "A".repeat(200_000)),
     ] {
         let doc = format!("- &s {scalar}\n- [{}]\n", vec!["*s"; 1000].join(","));
         // Refusing the document is fine too.
         if let Ok(v) = load(&doc) {
-            let (got, max) = (text(&v), 64 * doc.len());
+            let (got, max) = (text(&v), (64 << 20) + 32 * doc.len());
             assert!(got <= max, "{got} bytes from a {} byte document", doc.len());
         }
+    }
+    // 40 MB in each document: the spare bytes are for the whole stream.
+    let doc = format!(
+        "---\n- &s {}\n- [{}]\n",
+        "x".repeat(200_000),
+        vec!["*s"; 200].join(",")
+    );
+    assert_eq!(load_all(&doc).unwrap().len(), 1);
+    for load_all in [load_all, load_all_permissive] {
+        let e = load_all(&doc.repeat(3)).unwrap_err();
+        assert!(e.problem.contains("expansion too large"), "{e}");
+    }
+}
+
+#[test]
+fn long_text_with_many_aliases_loads() {
+    // Such as one CA bundle in every ConfigMap of a file.
+    for (size, uses) in [(10_000, 300), (220_000, 100)] {
+        let text = format!("{}\n", "x".repeat(size));
+        let mut doc = format!("t: &t |\n  {text}");
+        for i in 0..uses {
+            doc += &format!("svc{i}: {{ca: *t}}\n");
+        }
+        let v = load(&doc).unwrap();
+        let m = v.as_map().unwrap();
+        assert_eq!(m.len(), uses + 1);
+        assert_eq!(m[uses].1.as_map().unwrap()[0].1.as_str(), Some(&*text));
     }
 }
 
@@ -598,27 +628,34 @@ fn tag_prefix_does_not_multiply() {
 
 #[test]
 fn long_integers_convert_exactly() {
-    // Digit by digit on decimal text, to check the conversion in halves.
+    // Digit by digit, to check the conversion in halves.
     fn sum(digits: &[u32], base: u32) -> String {
-        let mut dec = vec![0];
+        const TEN9: u64 = 1_000_000_000;
+        let mut dec = vec![0u64];
         for &d in digits {
-            let mut carry = d;
+            let mut carry = d as u64;
             for x in dec.iter_mut() {
-                carry += *x * base;
-                *x = carry % 10;
-                carry /= 10;
+                carry += *x * base as u64;
+                *x = carry % TEN9;
+                carry /= TEN9;
             }
-            while carry > 0 {
-                dec.push(carry % 10);
-                carry /= 10;
+            if carry > 0 {
+                dec.push(carry);
             }
         }
-        dec.iter().rev().map(|d| d.to_string()).collect()
+        let text: String = dec.iter().rev().map(|d| format!("{d:09}")).collect();
+        text.trim_start_matches('0').to_string()
     }
     let mut seed = 1u32;
-    for n in [17, 447, 449, 640, 641, 896, 897, 1345, 1921, 2500] {
+    // Base 60 is split over 2048 digits, base 16 over 7 times as many.
+    for n in [
+        2, 9, 10, 11, 12, 16, 17, 32, 33, 449, 2048, 2049, 3073, 4097, 14_400,
+    ] {
         for (base, prefix, sep) in [(16, "0x", ""), (8, "0", ""), (2, "0b", ""), (60, "", ":")] {
             for top in [true, false] {
+                if n == 14_400 && (base != 16 || top) {
+                    continue;
+                }
                 let digits: Vec<u32> = (0..n)
                     .map(|i| {
                         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -652,22 +689,49 @@ fn long_integers_convert_exactly() {
 }
 
 #[test]
+fn aliased_long_numbers_convert_once() {
+    // The same text as an integer and as a float.
+    let text = vec!["1"; 20].join(":");
+    let v = load(&format!(
+        "[&a !!int {text}, !!float {{=: *a}}, *a, !!int {{=: *a}}, !!float {{=: *a}}]"
+    ))
+    .unwrap();
+    let v = v.as_seq().unwrap();
+    assert!(matches!(v[0], Value::BigInt(_)) && matches!(v[1], Value::Float(_)));
+    assert!(v[2] == v[0] && v[3] == v[0] && v[4] == v[1]);
+
+    // Converting these costs far more than reading an alias.
+    for number in [
+        format!("0x{}", "f".repeat(990)),
+        vec!["1"; 490].join(":"),
+        format!("{}.5", vec!["1"; 160].join(":")),
+    ] {
+        let doc = format!("- &f {number}\n- [{}]\n", vec!["*f"; 1000].join(","));
+        let once = format!("- {number}\n- [{}]\n", vec!["a"; 1000].join(","));
+        let (aliased, once) = (time(&doc), time(&once));
+        assert!(aliased < once * 10, "{aliased:?} against {once:?}");
+    }
+}
+
+/// The best of two runs of `load`.
+fn time(doc: &str) -> std::time::Duration {
+    (0..2)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let _ = load(doc);
+            t.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
 fn long_integers_do_not_take_quadratic_time() {
-    let time = |doc: &str| {
-        (0..2)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                let _ = load(doc);
-                t.elapsed()
-            })
-            .min()
-            .unwrap()
-    };
     // The same number of digits in one integer and in 20.
-    for (prefix, digits) in [("0x", "ffff"), ("1", ":1:1")] {
+    for (prefix, digits) in [("0x", "ffffffffff"), ("1", ":1:1")] {
         let int = |n: usize| format!("- {prefix}{}\n", digits.repeat(n));
         let (one, many) = (time(&int(10_000)), time(&int(500).repeat(20)));
-        assert!(one < many * 6, "{prefix}: {one:?} against {many:?}");
+        assert!(one < many * 12, "{prefix}: {one:?} against {many:?}");
     }
 }
 

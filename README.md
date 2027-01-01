@@ -132,7 +132,7 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
 * Aliased nodes are shared in the node tree but copied when constructing a `Value` (PyYAML
   shares the Python object). To stop "billion laughs" documents, construction fails with
   "alias expansion too large" past 32x the number of distinct nodes (+1024), or past 32x the bytes
-  of scalar text (+64 per node that the first limit allows); the nesting limit also counts through
+  of scalar text (+64 MiB, once for the whole stream); the nesting limit also counts through
   aliases. Merge keys are bounded by the same number of pairs ("merge expansion too large"), once
   for all the mappings of a document, and per call in `flatten_mapping`.
 * A `%TAG` prefix is copied into every tag that uses it. Past 32x the size of the input (+1 MiB)

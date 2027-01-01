@@ -29,7 +29,7 @@ pub fn compose(text: &str) -> Result<Option<Rc<Node>>, Error> {
 
 /// `yaml.safe_load_all`.
 pub fn load_all(text: &str) -> Result<Vec<Value>, Error> {
-    compose_all(text)?.iter().map(|n| n.to_value()).collect()
+    value::construct_all(&compose_all(text)?, false)
 }
 
 /// `yaml.safe_load`: `Value::Null` for an empty stream.
@@ -42,10 +42,7 @@ pub fn load(text: &str) -> Result<Value, Error> {
 
 /// `yaml.load_all` with a `SafeLoader` that accepts any unknown `!tag` (graphify's loader).
 pub fn load_all_permissive(text: &str) -> Result<Vec<Value>, Error> {
-    compose_all(text)?
-        .iter()
-        .map(|n| n.to_value_permissive())
-        .collect()
+    value::construct_all(&compose_all(text)?, true)
 }
 
 /// Single-document variant of [`load_all_permissive`].
