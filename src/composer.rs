@@ -23,6 +23,8 @@ struct Anchor {
 pub(crate) struct Composer {
     sc: Scanner,
     handles: HashMap<String, String>,
+    /// Bytes of tag prefix that the rest of the stream may still copy into nodes.
+    prefix_left: usize,
     anchors: HashMap<String, Anchor>,
     /// Subtree height of each collection (aliases included), keyed by node address.
     heights: HashMap<*const Node, usize, PtrBuild>,
@@ -73,6 +75,7 @@ impl Composer {
         Ok(Composer {
             sc,
             handles: HashMap::new(),
+            prefix_left: text.len().saturating_mul(32).saturating_add(1 << 20),
             anchors: HashMap::new(),
             heights: HashMap::default(),
         })
@@ -258,7 +261,13 @@ impl Composer {
             None => None,
             Some((None, suffix)) => Some(suffix),
             Some((Some(handle), suffix)) => match self.handles.get(&handle) {
-                Some(prefix) => Some(format!("{prefix}{suffix}")),
+                Some(prefix) => {
+                    self.prefix_left =
+                        self.prefix_left.checked_sub(prefix.len()).ok_or_else(|| {
+                            cerr(None, None, "tag prefix expansion too large", tag_mark)
+                        })?;
+                    Some(format!("{prefix}{suffix}"))
+                }
                 None => {
                     return Err(perr(
                         Some("while parsing a node"),

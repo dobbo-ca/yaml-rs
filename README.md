@@ -134,6 +134,8 @@ From `graphify/extractors/yaml_config.py`, `manifest_ingest.py` and `extractors/
   "alias expansion too large" past 32x the number of distinct nodes (+1024); the nesting limit
   also counts through aliases. `flatten_mapping` (merge keys) is bounded the same way ("merge
   expansion too large").
+* A `%TAG` prefix is copied into every tag that uses it. Past 32x the size of the input (+1 MiB)
+  these copies are an error ("tag prefix expansion too large"); PyYAML has no limit.
 * `!!int`/`!!float` follow Python's `int()`/`float()` (surrounding whitespace, signs, `inf`,
   `nan`) except that non-ASCII Unicode digits are refused.
 * Malformed explicit-tag scalars where Python's `int()`/`base64` are lenient in odd ways

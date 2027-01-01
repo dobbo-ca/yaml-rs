@@ -511,3 +511,20 @@ fn repeated_keys_in_small_and_large_maps() {
         assert_eq!(err.problem, "found unhashable key");
     }
 }
+
+#[test]
+fn tag_prefix_does_not_multiply() {
+    let doc = format!(
+        "%TAG !a! {}\n---\n{}",
+        "x".repeat(20_000),
+        "- !a!x\n".repeat(1000)
+    );
+    if let Ok(Some(r)) = compose(&doc) {
+        let got: usize = r.items().unwrap().iter().map(|n| n.tag.len()).sum();
+        assert!(
+            got <= 64 * doc.len(),
+            "{got} tag bytes from a {} byte document",
+            doc.len()
+        );
+    }
+}
