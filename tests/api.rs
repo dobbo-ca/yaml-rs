@@ -528,3 +528,55 @@ fn tag_prefix_does_not_multiply() {
         );
     }
 }
+
+/// 40 levels, each using the previous one twice: 2^40 paths through 81 nodes.
+fn alias_dag() -> std::rc::Rc<Node> {
+    let mut doc = String::from("- &a0 x\n");
+    for i in 1..=40 {
+        doc += &format!("- &a{i} [*a{}, *a{}]\n", i - 1, i - 1);
+    }
+    root(&doc)
+}
+
+#[test]
+fn node_debug_output_is_bounded_with_shared_aliases() {
+    struct Limit(usize);
+    impl std::fmt::Write for Limit {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.checked_sub(s.len()).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let r = std::fmt::write(&mut Limit(10 << 20), format_args!("{:?}", alias_dag()));
+    assert!(r.is_ok(), "more than 10 MiB from a 1 KB document");
+}
+
+#[test]
+fn node_debug_and_equality_see_the_whole_tree() {
+    let a = root("- &k {x: 'y'}\n- *k\n");
+    let NodeKind::Sequence { items, .. } = &a.kind else {
+        panic!("{a:?}")
+    };
+    let text = format!("{:?}", items[0]);
+    assert!(text.starts_with(
+        "Node { tag: \"tag:yaml.org,2002:map\", kind: Mapping { pairs: [(Node { tag: \
+         \"tag:yaml.org,2002:str\", kind: Scalar { value: \"x\", style: Plain }, start: Mark {"
+    ));
+    // The alias is printed as a reference to the anchored node.
+    let alias = format!("Node {{ start: {:?}, .. }}", items[0].start);
+    assert!(format!("{a:?}").contains(&format!("[{text}, {alias}]")));
+
+    assert_eq!(a, root("- &k {x: 'y'}\n- *k\n"));
+    assert_ne!(a, root("- &k {x: 'z'}\n- *k\n"));
+    assert_ne!(a, root("- &k {x: \"y\"}\n- *k\n"));
+    assert_ne!(a, root("- &k {x: 'y'}\n- k\n"));
+    assert_ne!(a, root("- &k ['x', y]\n- *k\n"));
+}
+
+#[test]
+fn node_equality_terminates_with_shared_aliases() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(alias_dag() == alias_dag()));
+    let equal = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(equal, Ok(true));
+}
